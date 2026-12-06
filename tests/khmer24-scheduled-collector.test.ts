@@ -43,6 +43,22 @@ describe('Khmer24 scheduled collector wiring', () => {
     expect(scrapeTarget).toHaveBeenCalledTimes(2);
   });
 
+  it('records numeric request counters even when a category fails', async () => {
+    const diagnostic = jest.fn();
+    const scrapeTarget = jest.fn<ReturnType<ScrapeTarget>, Parameters<ScrapeTarget>>();
+    scrapeTarget.mockImplementation(async (_target, _max, _start, _days, _full, _discover, stats) => {
+      expect(stats).toBeDefined();
+      Object.assign(stats!, { categoryAttempts: 2, feedNavigations: 2, detailNavigations: 3,
+        observedRequests: 30, responses: 15, failedRequests: 10, routedContinued: 17, routedBlocked: 10 });
+      throw new Error('incomplete feed');
+    });
+    await expect(collectScheduledKhmer24({ scrapeTarget, launch, diagnostic })).rejects.toThrow('incomplete feed');
+    expect(diagnostic).toHaveBeenCalledWith('category-request-counts', 0, undefined, {
+      categoryAttempts: 2, feedNavigations: 2, detailNavigations: 3,
+      observedRequests: 30, responses: 15, failedRequests: 10, routedContinued: 17, routedBlocked: 10,
+    });
+  });
+
   it('closes an active browser when the collection deadline expires', async () => {
     let finish!: () => void;
     const close = jest.fn(async () => finish());
@@ -64,14 +80,16 @@ describe('Khmer24 scheduled collector wiring', () => {
 describe('Khmer24 hard deadline', () => {
   it('rejects even when closing the browser never settles the scraper', async () => {
     const close = jest.fn(async () => {});
+    const diagnostic = jest.fn();
     const scrapeTarget = jest.fn<ReturnType<ScrapeTarget>, Parameters<ScrapeTarget>>(
-      async (_target, _max, start) => {
+      async (_target, _max, start, _days, _full, _discover, stats) => {
         await start!();
+        stats!.observedRequests = 8;
         return new Promise(() => {});
       },
     );
     const pending = collectScheduledKhmer24({
-      scrapeTarget, launch: async () => ({ browser: {} as never, close }), timeoutMs: 20,
+      scrapeTarget, launch: async () => ({ browser: {} as never, close }), timeoutMs: 20, diagnostic,
     });
     let guard: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -82,10 +100,14 @@ describe('Khmer24 hard deadline', () => {
       expect(outcome).toContain('deadline exceeded');
     } finally { clearTimeout(guard); }
     expect(close).toHaveBeenCalledTimes(1);
+    expect(diagnostic.mock.calls.filter(call => call[0] === 'category-request-counts')).toEqual([
+      ['category-request-counts', 0, undefined, expect.objectContaining({ observedRequests: 8 })],
+    ]);
   });
 
   it('closes a browser whose launch finishes after cancellation', async () => {
     const controller = new AbortController();
+    const diagnostic = jest.fn();
     const close = jest.fn(async () => {});
     let finishLaunch!: () => void;
     const launch = jest.fn(async () => {
@@ -95,14 +117,15 @@ describe('Khmer24 hard deadline', () => {
     let started!: () => void;
     const ready = new Promise<void>(resolve => { started = resolve; });
     const scrapeTarget = jest.fn<ReturnType<ScrapeTarget>, Parameters<ScrapeTarget>>(
-      async (_target, _max, start) => {
+      async (_target, _max, start, _days, _full, _discover, stats) => {
+        stats!.categoryAttempts = 1;
         const pending = start!();
         started();
         await pending;
         return [];
       },
     );
-    const pending = expect(collectScheduledKhmer24({ scrapeTarget, launch, signal: controller.signal }))
+    const pending = expect(collectScheduledKhmer24({ scrapeTarget, launch, signal: controller.signal, diagnostic }))
       .rejects.toThrow('collection interrupted');
     await ready;
     controller.abort();
@@ -110,14 +133,18 @@ describe('Khmer24 hard deadline', () => {
     await pending;
     expect(close).toHaveBeenCalledTimes(1);
     expect(scrapeTarget).toHaveBeenCalledTimes(1);
+    expect(diagnostic.mock.calls.filter(call => call[0] === 'category-request-counts')).toEqual([
+      ['category-request-counts', 0, undefined, expect.objectContaining({ categoryAttempts: 1 })],
+    ]);
   });
 
   it('bounds a hung teardown and does not continue to another category', async () => {
     const diagnostic = jest.fn();
     const close = jest.fn(() => new Promise<void>(() => {}));
     const scrapeTarget = jest.fn<ReturnType<ScrapeTarget>, Parameters<ScrapeTarget>>(
-      async (_target, _max, start) => {
+      async (_target, _max, start, _days, _full, _discover, stats) => {
         const handle = await start!();
+        stats!.observedRequests = 3;
         await handle.close().catch(() => {});
         return [];
       },
@@ -128,10 +155,25 @@ describe('Khmer24 hard deadline', () => {
     expect(close).toHaveBeenCalledTimes(1);
     expect(scrapeTarget).toHaveBeenCalledTimes(1);
     expect(diagnostic).toHaveBeenCalledWith('cleanup-failed');
+    expect(diagnostic.mock.calls.filter(call => call[0] === 'category-request-counts')).toEqual([
+      ['category-request-counts', 0, undefined, expect.objectContaining({ observedRequests: 3 })],
+    ]);
   });
 });
 
 describe('Khmer24 scheduled diagnostics', () => {
+  it('persists only the fixed numeric fields and rejects invalid counters', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'k24-counts-'));
+    const stats = { categoryAttempts: 1, feedNavigations: 1, detailNavigations: 2,
+      observedRequests: 10, responses: 5, failedRequests: 4, routedContinued: 6, routedBlocked: 4 };
+    try {
+      const withExtra = { ...stats, url: 'private request' };
+      writeKhmer24Diagnostic(directory, 'category-request-counts', 0, undefined, withExtra);
+      expect(JSON.parse(fs.readFileSync(path.join(directory, 'collector.log'), 'utf8')).requestCounts).toEqual(stats);
+      expect(() => writeKhmer24Diagnostic(directory, 'category-request-counts', 0, undefined,
+        { ...stats, responses: -1 })).toThrow('Invalid Khmer24 diagnostic counters');
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  });
   it('rotates bounded private diagnostics, including an oversized prior log', () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'k24-diagnostics-'));
     try {

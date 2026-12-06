@@ -201,8 +201,13 @@ async function checkCloudflareBlock(page: Page, url: string) {
  * Custom Traffic Guard: Blocks unneeded heavy visual assets,
  * but ALLOWS scripts and XHR so Nuxt/Vue can hydrate the page.
  */
-async function setupRelaxedTrafficGuard(page: Page) {
-  await attachTrafficGuard(page);
+async function setupRelaxedTrafficGuard(page: Page, stats?: Khmer24RequestCounts) {
+  await attachTrafficGuard(page, stats ? {
+    onDecision: decision => {
+      if (decision === 'blocked') stats.routedBlocked++;
+      else stats.routedContinued++;
+    },
+  } : undefined);
 }
 
 /**
@@ -227,12 +232,14 @@ async function fetchListingUrlsFromFeed(
   maxLinks = 15,
   days?: 2 | 14,
   fullCoverage = false,
+  stats?: Khmer24RequestCounts,
 ): Promise<string[]> {
   const feedUrl = buildFeedPageUrl(target, days, maxLinks);
   const page = await ctx.newPage();
 
   try {
-    await setupRelaxedTrafficGuard(page);
+    await setupRelaxedTrafficGuard(page, stats);
+    if (stats) stats.feedNavigations++;
     const response = await page.goto(feedUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
     const status = response?.status();
     if (status === 401 || status === 403) {
@@ -276,12 +283,13 @@ async function fetchListingUrlsFromFeed(
  *
  * Falls back to DOM extraction if JSON-LD is missing or malformed.
  */
-export async function scrapeListingDetail(ctx: BrowserContext, target: ScrapeTarget, url: string, requireOriginalDate = false): Promise<RawListing | null> {
+export async function scrapeListingDetail(ctx: BrowserContext, target: ScrapeTarget, url: string, requireOriginalDate = false, stats?: Khmer24RequestCounts): Promise<RawListing | null> {
   const page = await ctx.newPage();
   let listing: RawListing | null = null;
 
   try {
-    await setupRelaxedTrafficGuard(page);
+    await setupRelaxedTrafficGuard(page, stats);
+    if (stats) stats.detailNavigations++;
     const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 });
     const status = response?.status();
     if (status === 401 || status === 403) {
@@ -536,6 +544,22 @@ export async function scrapeListingDetail(ctx: BrowserContext, target: ScrapeTar
  */
 export type Khmer24DiscoveryCallback = (count: number) => void | Promise<void>;
 
+/** Browser-observed events only; excludes external HTTP operations such as map-link resolution.
+ * Category attempts include failed launches and cancellation before launch.
+ * Responses include HTTP errors; failed requests include intentional aborts.
+ * Routing counts are decisions before execution, not guaranteed network transfers.
+ */
+export interface Khmer24RequestCounts {
+  categoryAttempts: number;
+  feedNavigations: number;
+  detailNavigations: number;
+  observedRequests: number;
+  responses: number;
+  failedRequests: number;
+  routedContinued: number;
+  routedBlocked: number;
+}
+
 export async function scrapeTargetWithBrowser(
   browser: Browser,
   target: ScrapeTarget,
@@ -543,6 +567,7 @@ export async function scrapeTargetWithBrowser(
   days?: 2 | 14,
   fullCoverage = false,
   onDiscovery?: Khmer24DiscoveryCallback,
+  stats?: Khmer24RequestCounts,
 ): Promise<RawListing[]> {
   console.log(`\n🔎 Scraping [${target.name}]...`);
   const listings: RawListing[] = [];
@@ -557,15 +582,20 @@ export async function scrapeTargetWithBrowser(
   const ctx = await browser.newContext(contextOptions);
 
   try {
+    if (stats) {
+      ctx.on('request', () => { stats.observedRequests++; });
+      ctx.on('response', () => { stats.responses++; });
+      ctx.on('requestfailed', () => { stats.failedRequests++; });
+    }
     // 1. Get raw URLs from feed
-    const urls = await fetchListingUrlsFromFeed(ctx, target, maxListings, days, fullCoverage);
+    const urls = await fetchListingUrlsFromFeed(ctx, target, maxListings, days, fullCoverage, stats);
     await onDiscovery?.(urls.length);
     console.log(`  🔗 Found ${urls.length} raw URLs in feed.`);
 
     // 2. Process each URL
     for (const url of urls) {
       console.log(`  📄 Processing: ${url.split('/').pop()}`);
-      const listing = await scrapeListingDetail(ctx, target, url, days !== undefined || fullCoverage);
+      const listing = await scrapeListingDetail(ctx, target, url, days !== undefined || fullCoverage, stats);
       if (listing) {
         if (days !== undefined && !isKhmer24OriginalWithinDays(listing.posted_at, days)) {
           staleCount++;
@@ -601,12 +631,14 @@ export async function scrapeTargetWithRecovery(
   days?: 2 | 14,
   fullCoverage = false,
   onDiscovery?: Khmer24DiscoveryCallback,
+  stats?: Khmer24RequestCounts,
 ): Promise<RawListing[]> {
   for (let attempt = 0; attempt < 2; attempt++) {
     let handle: CamoufoxBrowser | null = null;
     try {
+      if (stats) stats.categoryAttempts++;
       handle = await launchBrowser();
-      return await scrapeTargetWithBrowser(handle.browser, target, maxListings, days, fullCoverage, onDiscovery);
+      return await scrapeTargetWithBrowser(handle.browser, target, maxListings, days, fullCoverage, onDiscovery, stats);
     } catch (err: unknown) {
       if (attempt !== 0 || !isKhmer24BrowserClosedError(err)) throw err;
       console.warn(`⚠️  [Khmer24] Camoufox closed while scraping ${target.name}; restarting this category once.`);

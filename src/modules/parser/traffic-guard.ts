@@ -7,6 +7,8 @@ export interface TrafficGuardOptions {
   allowImages?: boolean;
   /** Additional URL substrings to abort */
   extraBlockedPatterns?: string[];
+  /** Counts routing decisions without recording any request data. */
+  onDecision?: (decision: 'blocked' | 'continued') => void;
 }
 
 /**
@@ -22,26 +24,30 @@ export async function attachTrafficGuard(
   page: Page,
   options: TrafficGuardOptions = {},
 ): Promise<void> {
-  const { allowStylesheets = false, allowImages = false, extraBlockedPatterns = [] } = options;
+  const { allowStylesheets = false, allowImages = false, extraBlockedPatterns = [], onDecision } = options;
 
   await page.route('**/*', (route: Route) => {
     const req: Request = route.request();
     const type = req.resourceType();
     const url = req.url().toLowerCase();
+    const block = () => {
+      onDecision?.('blocked');
+      return route.abort();
+    };
 
     // 1. Block heavy binary media and fonts
     if (['media', 'font', 'other'].includes(type)) {
-      return route.abort();
+      return block();
     }
 
     // 2. Block images unless explicitly requested (images are 80%+ of total page weight)
     if (!allowImages && type === 'image') {
-      return route.abort();
+      return block();
     }
 
     // 3. Block stylesheets for headless scrapers (CSS is useless for DOM/JSON extraction)
     if (!allowStylesheets && type === 'stylesheet') {
-      return route.abort();
+      return block();
     }
 
     // 4. Block analytics, trackers, telemetry, and logging beacons
@@ -63,9 +69,10 @@ export async function attachTrafficGuard(
       url.includes('graph.facebook.com/logging') ||
       extraBlockedPatterns.some((pattern) => url.includes(pattern))
     ) {
-      return route.abort();
+      return block();
     }
 
+    onDecision?.('continued');
     return route.continue();
   });
 }

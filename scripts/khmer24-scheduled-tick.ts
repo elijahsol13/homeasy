@@ -2,6 +2,7 @@ import type { RawListing } from '../src/modules/parser/schemas';
 import path from 'node:path';
 import fs from 'node:fs';
 import type { CamoufoxBrowser } from '../src/modules/parser/camoufox-server';
+import type { Khmer24RequestCounts } from '../src/modules/parser/khmer24.scraper';
 import { KHMER24_MAX_LISTINGS } from '../src/modules/parser/khmer24-run-summary';
 
 const FEED_LIMIT = 250;
@@ -10,17 +11,30 @@ const CLEANUP_TIMEOUT_MS = 35_000;
 const LOG_LIMIT = 256 * 1024;
 
 type DiagnosticEvent = 'tick-start' | 'tick-finished' | 'tick-failed' | 'collection-start' |
-  'category-start' | 'category-discovered' | 'category-finished' | 'collection-finished' |
+  'category-start' | 'category-discovered' | 'category-finished' | 'category-request-counts' | 'collection-finished' |
   'collection-deadline' | 'collection-interrupted' | 'collection-failed' | 'cleanup-failed';
-type Diagnostic = (event: DiagnosticEvent, category?: number, count?: number) => void;
+type Diagnostic = (event: DiagnosticEvent, category?: number, count?: number, requestCounts?: Khmer24RequestCounts) => void;
 
 /** Keep only fixed operational events and numeric counts; never store raw scraper output. */
-export function writeKhmer24Diagnostic(directory: string, event: DiagnosticEvent, category?: number, count?: number): void {
+export function writeKhmer24Diagnostic(directory: string, event: DiagnosticEvent, category?: number, count?: number, requestCounts?: Khmer24RequestCounts): void {
+  const counters = requestCounts && {
+    categoryAttempts: requestCounts.categoryAttempts,
+    feedNavigations: requestCounts.feedNavigations,
+    detailNavigations: requestCounts.detailNavigations,
+    observedRequests: requestCounts.observedRequests,
+    responses: requestCounts.responses,
+    failedRequests: requestCounts.failedRequests,
+    routedContinued: requestCounts.routedContinued,
+    routedBlocked: requestCounts.routedBlocked,
+  };
+  if (counters && !Object.values(counters).every(value => Number.isSafeInteger(value) && value >= 0)) {
+    throw new Error('Invalid Khmer24 diagnostic counters');
+  }
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (!fs.lstatSync(directory).isDirectory()) throw new Error('Invalid diagnostic directory');
   fs.chmodSync(directory, 0o700);
   const filename = path.join(directory, 'collector.log');
-  const line = JSON.stringify({ at: new Date().toISOString(), event, category, count }) + '\n';
+  const line = JSON.stringify({ at: new Date().toISOString(), event, category, count, requestCounts: counters }) + '\n';
   const open = () => fs.openSync(filename, fs.constants.O_WRONLY | fs.constants.O_CREAT |
     fs.constants.O_APPEND | fs.constants.O_NOFOLLOW, 0o600);
   let fd = open();
@@ -69,6 +83,13 @@ export async function collectScheduledKhmer24(options?: {
   let launching: Promise<CamoufoxBrowser> | undefined;
   let cancellation: Error | undefined;
   let cleanupFailed = false;
+  let activeRequestCounts: { category: number; stats: Khmer24RequestCounts } | undefined;
+  const flushRequestCounts = () => {
+    if (!activeRequestCounts) return;
+    const { category, stats } = activeRequestCounts;
+    activeRequestCounts = undefined;
+    diagnostic('category-request-counts', category, undefined, { ...stats });
+  };
   const closings = new WeakMap<CamoufoxBrowser, Promise<void>>();
   const checkDeadline = () => {
     if (cancellation) throw cancellation;
@@ -115,12 +136,22 @@ export async function collectScheduledKhmer24(options?: {
     for (const [category, target] of KHMER24_TARGETS.entries()) {
       checkDeadline();
       diagnostic('category-start', category);
-      const result = await scrapeTarget(target, FEED_LIMIT, launchWithinDeadline, 2, true, count => {
-        checkDeadline();
-        if (count > remaining) throw new Error('Khmer24 discovery budget exceeded');
-        remaining -= count;
-        diagnostic('category-discovered', category, count);
-      });
+      const stats: Khmer24RequestCounts = {
+        categoryAttempts: 0, feedNavigations: 0, detailNavigations: 0,
+        observedRequests: 0, responses: 0, failedRequests: 0, routedContinued: 0, routedBlocked: 0,
+      };
+      activeRequestCounts = { category, stats };
+      let result: RawListing[];
+      try {
+        result = await scrapeTarget(target, FEED_LIMIT, launchWithinDeadline, 2, true, count => {
+          checkDeadline();
+          if (count > remaining) throw new Error('Khmer24 discovery budget exceeded');
+          remaining -= count;
+          diagnostic('category-discovered', category, count);
+        }, stats);
+      } finally {
+        flushRequestCounts();
+      }
       checkDeadline();
       if (cleanupFailed) throw new Error('Khmer24 browser cleanup failed');
       listings.push(...result);
@@ -138,11 +169,15 @@ export async function collectScheduledKhmer24(options?: {
   } finally {
     clearTimeout(timer);
     options?.signal?.removeEventListener('abort', onInterrupt);
-    if (active) await close(active);
-    // A launch can be in progress when the timer fires. The real launcher
-    // aborts startup and stops its group; a late handle is closed above.
-    if (launching) await boundedCleanup(launching.catch(() => {}), cleanupTimeout);
-    if (cleanupFailed) throw new Error('Khmer24 browser cleanup failed');
+    try {
+      if (active) await close(active);
+      // A launch can be in progress when the timer fires. The real launcher
+      // aborts startup and stops its group; a late handle is closed above.
+      if (launching) await boundedCleanup(launching.catch(() => {}), cleanupTimeout);
+      if (cleanupFailed) throw new Error('Khmer24 browser cleanup failed');
+    } finally {
+      flushRequestCounts();
+    }
   }
 }
 
@@ -161,8 +196,8 @@ export async function scheduledKhmer24Tick(collect: () => Promise<RawListing[]>,
 
 if (require.main === module) {
   const controller = new AbortController();
-  const diagnostic: Diagnostic = (event, category, count) => {
-    try { writeKhmer24Diagnostic(path.resolve('data/k24_schedule/diagnostics'), event, category, count); }
+  const diagnostic: Diagnostic = (event, category, count, requestCounts) => {
+    try { writeKhmer24Diagnostic(path.resolve('data/k24_schedule/diagnostics'), event, category, count, requestCounts); }
     catch { console.error('Khmer24 diagnostic write failed'); }
   };
   void (async () => {

@@ -6,7 +6,9 @@ import {
   isKhmer24BrowserClosedError,
   scrapeTargetWithRecovery,
   scrapeListingDetail,
+  type Khmer24RequestCounts,
 } from '../src/modules/parser/khmer24.scraper';
+import { EventEmitter } from 'node:events';
 import type { Browser, BrowserContext } from 'playwright';
 import type { CamoufoxBrowser } from '../src/modules/parser/camoufox-server';
 import { isKhmer24OriginalWithinDays, isStaleKhmer24Original, khmer24OriginalPostedAt, khmer24PublishedAt, khmer24SourceLocation, parseKhmer24DetailHtml } from '../src/modules/parser/khmer24-http';
@@ -671,15 +673,48 @@ describe('complete Khmer24 acquisition', () => {
         content: async () => options.html ?? '<html></html>',
         title: jest.fn(async () => ''), evaluate: jest.fn(async () => payload), close: jest.fn(async () => {}) };
       const pages = [feedPage, ...detailPages];
-      const context = { newPage: jest.fn(async () => {
+      const context = Object.assign(new EventEmitter(), { newPage: jest.fn(async () => {
         const page = pages.shift();
         if (!page) throw new Error('unexpected detail navigation');
         return page;
-      }), close: jest.fn(async () => {}) };
+      }), close: jest.fn(async () => {}) });
       const handle: CamoufoxBrowser = { browser: { newContext: jest.fn(async () => context) } as unknown as Browser,
         close: jest.fn(async () => {}) };
-      return { context, handle };
+      return { context, handle, feedPage };
     }
+
+    test('counts navigation, browser events and routing across a recovered category', async () => {
+      const crashed = detail();
+      const first = categoryHandle(feed([post(1)], 1, 250), [crashed.page]);
+      const second = categoryHandle(feed([], 0, 250));
+      const stats: Khmer24RequestCounts = {
+        categoryAttempts: 0, feedNavigations: 0, detailNavigations: 0,
+        observedRequests: 0, responses: 0, failedRequests: 0, routedContinued: 0, routedBlocked: 0,
+      };
+      for (const fixture of [first, second]) {
+        fixture.feedPage.goto.mockImplementation(async () => {
+          const [, routeHandler] = fixture.feedPage.route.mock.calls[0] as unknown as [string, (route: unknown) => Promise<void>];
+          for (const resourceType of ['document', 'image']) {
+            fixture.context.emit('request');
+            await routeHandler({ request: () => ({ resourceType: () => resourceType, url: () => 'https://example.test/resource' }),
+              abort: async () => { fixture.context.emit('requestfailed'); },
+              continue: async () => { fixture.context.emit('response'); } });
+          }
+          return { status: () => 200 };
+        });
+      }
+      crashed.page.goto.mockImplementationOnce(async () => {
+        first.context.emit('request');
+        first.context.emit('requestfailed');
+        throw new Error('Browser closed');
+      });
+      const launch = jest.fn().mockResolvedValueOnce(first.handle).mockResolvedValueOnce(second.handle);
+      const result = expect(scrapeTargetWithRecovery(target, 250, launch, 14, true, undefined, stats)).resolves.toEqual([]);
+      await jest.runAllTimersAsync();
+      await result;
+      expect(stats).toEqual({ categoryAttempts: 2, feedNavigations: 2, detailNavigations: 1,
+        observedRequests: 5, responses: 2, failedRequests: 3, routedContinued: 2, routedBlocked: 2 });
+    });
 
     test('reports all discovered IDs before detail navigation, including stale and terminal exclusions', async () => {
       jest.setSystemTime(new Date('2026-12-04T00:00:00Z'));
