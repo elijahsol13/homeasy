@@ -11,6 +11,7 @@ describe('Khmer24 raw batch outbox', () => {
   const listings = Array.from({ length: 12 }, (_, i) => ({
     source_url: `https://www.khmer24.com/en/property/test-adid-${1234500 + i}`,
     raw_text: '2 bedroom apartment for rent Siem Reap $500', photos: [],
+    source_title: 'Original heading', source_text_origin: 'khmer24_json_ld_product' as const,
   }));
 
   beforeEach(() => { directory = fs.mkdtempSync(path.join(os.tmpdir(), 'k24-outbox-test-')); });
@@ -28,7 +29,10 @@ describe('Khmer24 raw batch outbox', () => {
 
     const delivery = jest.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       expect(init?.headers).toEqual(expect.objectContaining({ Authorization: `Bearer ${token}` }));
-      const body = JSON.parse(init?.body as string) as { listings: unknown[] };
+      const body = JSON.parse(init?.body as string) as { listings: typeof listings };
+      for (const listing of body.listings) {
+        expect(listing).toEqual(listings.find((original) => original.source_url === listing.source_url));
+      }
       return new Response(JSON.stringify({ newSourceItems: body.listings.length,
         updatedSourceItems: 0, unchangedSourceItems: 0, errors: [] }), { status: 200 });
     }) as unknown as typeof fetch;

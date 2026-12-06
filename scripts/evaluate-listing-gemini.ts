@@ -9,17 +9,26 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { GeminiProvider } from '../src/modules/ai/gemini.provider';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { createBenchmarkAiRouter, getBenchmarkModelLimits } from '../src/modules/ai/cascade';
+import { estimateAiInputTokens } from '../src/modules/ai/token-estimate';
+import { AiUnavailableError } from '../src/modules/ai/types';
 import { validateCanonicalListingBatch } from '../src/modules/parser/canonical-listing-extractor';
 import { LISTING_EXTRACTION_PROMPT, sanitizeListingFacts } from '../src/modules/parser/listing-extraction';
 import { prepareLlmInput } from '../src/modules/parser/extractor';
 
-const MODEL = 'gemini-3.5-flash-lite';
 const IDS = [9, 20, 110, 339, 70, 155, 2067, 5714];
 const arg = (name: string): string | undefined => process.argv.find((v) => v.startsWith(`--${name}=`))?.split('=').slice(1).join('=');
+const MODEL = arg('model') ?? 'gemini-3.5-flash-lite';
+const isGroq = MODEL.includes('/');
+const routeLimits = getBenchmarkModelLimits(MODEL);
+const limit = { rpm: routeLimits.rpm!, tpm: (routeLimits.inputTpm ?? routeLimits.tpm)!, rpd: routeLimits.rpd! };
 const OUTPUT = resolve(arg('output') ?? 'reports/homeasy-ai-extraction-stage6-repeatability-20261023.json');
 const repeats = Number(arg('repeats') ?? 1);
 if (!Number.isInteger(repeats) || repeats < 1 || repeats > 10) throw new Error('repeats must be between 1 and 10');
+const retry503 = Number(arg('retry-503') ?? 0);
+if (!Number.isInteger(retry503) || retry503 < 0 || retry503 > 2) throw new Error('retry-503 must be between 0 and 2');
+if (retry503 && !MODEL.startsWith('gemma-')) throw new Error('Explicit 503 retry is currently supported only for Gemma');
 const requestedIds = arg('ids') ? arg('ids')!.split(',').map(Number) : IDS;
 const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
 const REDACT = (s: string): string => s
@@ -47,7 +56,7 @@ function benchmarkMetrics(rows: Array<Record<string, unknown>>): Record<string, 
     byId.set(Number(row.id), series);
     const g = row.gold as { bedrooms: number | null; bathrooms: number | null; monthlyRentUsd: number | null };
     const facts = row.sanitized as Record<string, unknown> | null;
-    if (!facts || !g) continue;
+    if (!facts || !g || row.typedValidation !== true) continue;
     for (const [field, expected] of [['bedrooms', g.bedrooms], ['bathrooms', g.bathrooms], ['price', g.monthlyRentUsd]] as const) {
       if (expected === null) continue; // null gold = unverified, NOT ground-truth absence
       checkedGold++;
@@ -62,7 +71,7 @@ function benchmarkMetrics(rows: Array<Record<string, unknown>>): Record<string, 
     for (let a = 0; a < series.length; a++) for (let b = a + 1; b < series.length; b++) {
       const x = series[a]!.sanitized as Record<string, unknown> | null;
       const y = series[b]!.sanitized as Record<string, unknown> | null;
-      if (!x || !y) continue;
+      if (!x || !y || series[a]!.typedValidation !== true || series[b]!.typedValidation !== true) continue;
       pairs++;
       if (x.description_en === y.description_en) identicalDescriptions++;
       for (const field of fields) {
@@ -84,8 +93,6 @@ function benchmarkMetrics(rows: Array<Record<string, unknown>>): Record<string, 
 }
 
 async function main(): Promise<void> {
-  const provider = new GeminiProvider();
-  if (!provider.isAvailable()) throw new Error('Gemini key unavailable; no requests sent');
   const goldFile: { pairs: Gold[] } = JSON.parse(
     readFileSync(resolve('reports/homeasy-ai-extraction-stage4-gold-20261023.json'), 'utf8'),
   );
@@ -121,9 +128,24 @@ async function main(): Promise<void> {
   });
   db.close();
 
-  if (!process.argv.includes('--send-to-gemini')) {
+  const plannedRequests = samples.length * repeats;
+  const maxRequests = plannedRequests * (1 + retry503);
+  if (maxRequests > Math.min(16, limit!.rpd)) throw new Error('Maximum 16 generation attempts per benchmark, including retries');
+  // Reserve the same per-model input estimate and output budget as the router.
+  const maxOutputTokens = Math.min(routeLimits.maxOutputTokens!, routeLimits.outputTpm ?? Infinity);
+  const reservedTokens = Math.max(...samples.map((sample) => estimateAiInputTokens(
+    isGroq ? 'groq' : 'gemini', MODEL,
+    LISTING_EXTRACTION_PROMPT + (sample.source === 'Khmer24' ? `\n\nSOURCE-SPECIFIC NOTES:\n${sourceNotes}` : ''),
+    JSON.stringify([{ id: String(sample.id), text: sample.text }]),
+  ))) + (isGroq ? maxOutputTokens : 0);
+  if (reservedTokens > limit!.tpm) throw new Error('Single request exceeds conservative TPM reservation');
+  const perMinute = Math.min(limit.rpm, Math.floor(limit.tpm / reservedTokens),
+    Math.floor((routeLimits.outputTpm ?? Infinity) / maxOutputTokens));
+  const spacingMs = Math.ceil(61_000 / perMinute);
+
+  if (!process.argv.includes(isGroq ? '--send-to-groq' : '--send-to-gemini')) {
     console.log(JSON.stringify({ mode: 'preflight-only', model: MODEL, networkRequests: 0, repeats,
-      plannedRequests: samples.length * repeats, promptSha256: sha(LISTING_EXTRACTION_PROMPT),
+      plannedRequests, maxRequests, retry503, reservedTokens, spacingMs, limits: limit, promptSha256: sha(LISTING_EXTRACTION_PROMPT),
       sourceHashesVerified: samples.length,
       items: samples.map((s) => ({ id: s.id, source: s.source, rawChars: s.originalLength })),
       note: 'External execution must be separately permitted by the runtime; input may contain contacts.' }, null, 2));
@@ -131,15 +153,37 @@ async function main(): Promise<void> {
   }
 
   const results: Array<Record<string, unknown>> = [];
+  const retryEvents: Array<{ id: number; run: number; retry: number; delayMs: number }> = [];
+  let generationAttempts = 0;
+  const router = createBenchmarkAiRouter(MODEL, () => { generationAttempts++; });
+  let lastStart = 0;
   outer: for (const sample of samples) {
     const prompt = sample.source === 'Khmer24'
       ? `${LISTING_EXTRACTION_PROMPT}\n\nSOURCE-SPECIFIC NOTES:\n${sourceNotes}`
       : LISTING_EXTRACTION_PROMPT;
     const userPrompt = JSON.stringify([{ id: String(sample.id), text: sample.text }]);
     for (let run = 1; run <= repeats; run++) try {
-      const { data, metric } = await provider.generateJson<{ items: Array<{ id: string; result: unknown }> }>({
-        model: MODEL, systemPrompt: prompt, userPrompt, maxOutputTokens: 2048,
-      });
+      await sleep(Math.max(0, lastStart + spacingMs - Date.now()));
+      lastStart = Date.now();
+      type Batch = { items: Array<{ id: string; result: unknown }> };
+      let response;
+      for (let retry = 0; ; retry++) {
+        try {
+          response = await router.generateJson<Batch>({ model: MODEL, systemPrompt: prompt, userPrompt, maxOutputTokens });
+          break;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (!/503|overloaded|high demand/i.test(message) || retry >= retry503) throw error;
+          const quotaDelay = error instanceof AiUnavailableError ? error.retryAt - Date.now() : 0;
+          const delayMs = Math.max(quotaDelay, spacingMs, 65_000 * 2 ** retry) + Math.floor(Math.random() * 1000);
+          const event = { id: sample.id, run, retry: retry + 1, delayMs };
+          retryEvents.push(event);
+          await sleep(delayMs);
+          lastStart = Date.now();
+        }
+      }
+      const { data } = response;
+      const metric = response.metrics[response.metrics.length - 1]!;
       const validated = validateCanonicalListingBatch(data, new Map([[String(sample.id), sample.text]]));
       const raw = data?.items?.find((item) => item.id === String(sample.id))?.result;
       const sanitized = raw ? sanitizeListingFacts(raw, sample.text) : null;
@@ -184,14 +228,15 @@ async function main(): Promise<void> {
         rawChars: sample.originalLength, error: REDACT(message) });
       console.warn(JSON.stringify({ id: sample.id, error: REDACT(message).slice(0, 220) }));
       // Invalid/unavailable model or blocked network is systemic; avoid repeating calls.
-      if (/404|not found|not supported|403|permission|fetch failed|ENOTFOUND|ECONN/i.test(message)) break outer;
+      if (/400|404|not found|not supported|403|permission|fetch failed|ENOTFOUND|ECONN|429|RESOURCE_EXHAUSTED|quota|503|overloaded|request timeout|configured limits|AI inference is unavailable/i.test(message)) break outer;
     }
   }
   const metrics = benchmarkMetrics(results);
   writeFileSync(OUTPUT, JSON.stringify({ model: MODEL, repeats, selectedIds: chosenIds,
+    generationAttempts, maxRequests, retry503, retryEvents,
     note: 'Raw listing text and contacts omitted; no Khmer24 platform forms passed because historical payload provenance is uncertain.', metrics, results },
     (_key, value: unknown) => typeof value === 'string' ? REDACT(value) : value, 2) + '\n');
-  console.log(JSON.stringify({ output: OUTPUT, metrics }));
+  console.log(JSON.stringify({ output: OUTPUT, generationAttempts, retryEvents, metrics }));
 }
 
 main().catch((error) => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; });

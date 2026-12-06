@@ -1,6 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { sourceListingFacts } from './source-listing-facts';
 import { parseSourceListingPrice } from './source-price';
+import { persistedSourceEvidence } from './khmer24-source-text';
+import { extractDeterministicMetadata } from './deterministic-metadata';
+import { khmer24SourceSangkat } from './listing-extraction';
+import { extractPropertyMapUrlFromText } from './source-map-location';
+import { extractCoordinatesFromMapsUrl, extractPropertyPinCoordinatesFromMapsUrl, isCoordinateInSanityBounds } from '../../config/locations';
+import { isKnownKhmer24AdministrativePin } from './source-geography';
 
 export interface ListingCandidatePhoto {
   sourceItemId: number;
@@ -35,6 +41,12 @@ export interface ListingCandidate {
   price: number | null;
   category: string | null;
   offerType: 'rent' | 'sale' | null;
+  matchingEvidence?: Pick<ListingCandidate, 'facts' | 'identifiers' | 'price' | 'currency' | 'category' | 'offerType'>;
+}
+
+/** Historical display fields may remain useful to editors without proving identity. */
+export function candidateForMatching(candidate: ListingCandidate): ListingCandidate {
+  return candidate.matchingEvidence ? { ...candidate, ...candidate.matchingEvidence } : candidate;
 }
 
 interface SourceItemRow {
@@ -60,10 +72,6 @@ function parseArray<T>(value: unknown): T[] {
 
 function asString(value: unknown): string | null { return typeof value === 'string' && value.trim() ? value.trim() : null; }
 function asNumber(value: unknown): number | null { return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null; }
-
-function canonicalFacts(item: SourceItemRow, payload: Record<string, unknown>): Record<string, unknown> {
-  return sourceListingFacts(payload, item.raw_text);
-}
 
 function collectUrls(value: unknown, urls = new Set<string>(), path = ''): string[] {
   if (typeof value === 'string') {
@@ -92,6 +100,58 @@ function inferOfferType(rawText: string | null, facts: Record<string,unknown>): 
   if(/\b(for\s+sale|house\s+for\s+sell|property\s+for\s+sell|selling price|សម្រាប់លក់|លក់ផ្ទះ|លក់បន្ទាន់)\b/.test(value))return'sale';
   if(/\b(for\s+rent|rent(?:al)? price|monthly rent|\$\s*[\d,]+\s*\/\s*month|ជួល|សម្រាប់ជួល)\b/.test(value))return'rent';
   return null;
+}
+
+function historicalKhmer24MatchingEvidence(
+  payload: Record<string, unknown>, body: string | null, itemId: number,
+  storedIdentifiers: ListingCandidateIdentifier[],
+): NonNullable<ListingCandidate['matchingEvidence']> {
+  const facts = sourceListingFacts({}, body);
+  const sangkat = khmer24SourceSangkat(null, body);
+  if (sangkat) facts.sangkat = sangkat;
+  const price = parseSourceListingPrice(body);
+  const legacyContacts = payload.directContact && typeof payload.directContact === 'object'
+    ? payload.directContact as Record<string, unknown> : {};
+  const listing = payload.listing && typeof payload.listing === 'object'
+    ? payload.listing as Record<string, unknown> : {};
+  const phones = [legacyContacts.phone, listing.phone].map(asString).filter((value): value is string => value !== null);
+  const telegram = [legacyContacts.telegram, listing.telegram_contact].map(asString).filter((value): value is string => value !== null);
+  const identifiers: ListingCandidateIdentifier[] = extractDeterministicMetadata(body ?? '', { phoneNumbers: phones, telegramLinks: telegram })
+    .filter(entry => entry.type !== 'MAPS_URL' && entry.type !== 'MAPS_PLACE_ID')
+    .map(entry => ({ sourceItemId: itemId, type: entry.type, value: entry.normalizedValue }));
+  const propertyCodes = identifiers.filter(entry => entry.type === 'PROPERTY_CODE');
+  if (propertyCodes.length === 1) facts.property_code = propertyCodes[0]!.value;
+  const mapUrl = extractPropertyMapUrlFromText(body ?? '');
+  if (mapUrl) {
+    const coordinates = extractCoordinatesFromMapsUrl(mapUrl);
+    if (!coordinates || !isKnownKhmer24AdministrativePin(coordinates.latitude, coordinates.longitude)) {
+      facts.maps_url = mapUrl;
+      identifiers.push(...extractDeterministicMetadata('', { mapsUrls: [mapUrl] })
+        .map(entry => ({ sourceItemId: itemId, type: entry.type, value: entry.normalizedValue })));
+      const pin = extractPropertyPinCoordinatesFromMapsUrl(mapUrl);
+      if (pin && (facts.city === 'siem_reap' || facts.city === 'phnom_penh')
+        && isCoordinateInSanityBounds(pin.latitude, pin.longitude, facts.city)) {
+        facts.latitude = pin.latitude;
+        facts.longitude = pin.longitude;
+      }
+    }
+  }
+  const explicitContacts = new Map<string, string[]>([
+    ['PHONE', phones], ['TELEGRAM', telegram],
+    ['WHATSAPP', [asString(legacyContacts.whatsapp) ?? '']],
+    ['EMAIL', [asString(legacyContacts.email) ?? '']],
+  ]);
+  for (const entry of storedIdentifiers) {
+    if (explicitContacts.get(entry.type)?.some(value => value && value.toLowerCase() === entry.value.toLowerCase())
+      && !identifiers.some(identifier => identifier.type === entry.type && identifier.value.toLowerCase() === entry.value.toLowerCase())) {
+      identifiers.push(entry);
+    }
+  }
+  return {
+    facts, identifiers, currency: price?.currency ?? null,
+    price: price ? price.price / (price.currency === 'KHR' ? 4000 : 1) : null,
+    category: asString(facts.category), offerType: inferOfferType(body, facts),
+  };
 }
 
 function photoAssets(item: SourceItemRow, payload: Record<string, unknown>): ListingCandidatePhoto[] {
@@ -165,8 +225,9 @@ export class ListingCandidateBuilder {
       const representative = rowById.get(group.representativeId);
       if (!representative) continue;
       const payload = parseObject(representative.raw_payload_json);
-      const facts = canonicalFacts(representative, payload);
-      const priceFromText=parseSourceListingPrice(representative.raw_text);
+      const evidence = persistedSourceEvidence(representative.source_type, payload, representative.raw_text);
+      const facts = sourceListingFacts(payload, evidence.body);
+      const priceFromText=parseSourceListingPrice(evidence.body);
       const memberRows = group.memberIds.map((id) => rowById.get(id)).filter((row): row is SourceItemRow => Boolean(row));
       const allIdentifiers = memberRows.flatMap((item) => identifiersByItem.get(item.id) ?? []);
       const media = memberRows.flatMap((item) => photoAssets(item, parseObject(item.raw_payload_json)));
@@ -179,21 +240,23 @@ export class ListingCandidateBuilder {
       const factsPrice = asNumber(facts.price);
       const extractedPrice = priceFromText?.price ?? factsPrice;
       const candidateId = `${group.sourceType.toLowerCase()}:${representative.id}`;
+      const historical = group.sourceType === 'KHMER24' && (evidence.uncertain || Boolean(payload.legacyProperty));
       candidates.push({
         candidateId, sourceType: group.sourceType, representativeSourceItemId: representative.id,
         canonicalUrl: representative.canonical_url, sourceUrl: representative.source_url,
-        contentHash: representative.content_hash,
+        contentHash: evidence.useIndexedHash ? representative.content_hash : null,
         authorKey: representative.author_external_id?.trim().toLowerCase() ?? representative.author_name?.trim().toLowerCase() ?? null,
         repostClusterId: group.clusterId, sourceItemIds: group.memberIds,
         facts, identifiers: allIdentifiers, photoAssets: [...photoMap.values()].sort((a, b) => a.sourceUrl.localeCompare(b.sourceUrl)),
-        normalizedText: normalizeText(representative.raw_text),
+        normalizedText: normalizeText(evidence.body),
         publishedAt: representative.published_at,
         firstSeenAt: memberRows.map((item) => item.first_seen_at).sort()[0] ?? representative.first_seen_at,
         lastSeenAt: memberRows.map((item) => item.last_seen_at).sort().at(-1) ?? representative.last_seen_at,
         currency: priceFromText?.currency??currency,
         price: extractedPrice === null ? null : (priceFromText?.currency ?? currency) === 'KHR' ? extractedPrice / 4000 : extractedPrice,
         category: asString(facts.category),
-        offerType: inferOfferType(representative.raw_text,facts),
+        offerType: inferOfferType(evidence.body,facts),
+        ...(historical ? { matchingEvidence: historicalKhmer24MatchingEvidence(payload, evidence.body, representative.id, allIdentifiers) } : {}),
       });
     }
     return candidates.sort((a, b) => a.representativeSourceItemId - b.representativeSourceItemId);

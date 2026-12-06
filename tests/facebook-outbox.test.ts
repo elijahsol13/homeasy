@@ -27,6 +27,34 @@ describe('Facebook delivery outbox', () => {
     expect(fs.readdirSync(directory).filter((f) => f.endsWith('.json'))).toHaveLength(0);
   });
 
+  it('identifies new listings only from the current acknowledged batch, not replay or duplicates', async () => {
+    const offline = jest.fn(async () => { throw new Error('offline'); }) as unknown as typeof fetch;
+    await expect(queueFacebookBatch(target, listings, directory, url, token, offline)).rejects.toThrow('offline');
+    const current = ['457', '458'].map(id => ({ ...listings[0], source_url: `https://www.facebook.com/groups/123/posts/${id}` }));
+    const online = jest.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const batch = JSON.parse(init?.body as string) as { listings: typeof listings };
+      const count = batch.listings.filter(listing => !listing.source_url.endsWith('/457')).length;
+      return new Response(JSON.stringify({ newSourceItems: count, updatedSourceItems: 0,
+        unchangedSourceItems: batch.listings.length - count, errors: [] }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const onNew = jest.fn();
+    const result = await queueFacebookBatch(target, current, directory, url, token, online,
+      undefined, 30_000, 'Facebook', 10, onNew);
+    expect(result.newSourceItems).toBe(2);
+    expect(onNew).toHaveBeenCalledTimes(1);
+    expect(onNew).toHaveBeenCalledWith(current[1]);
+    expect(fs.readdirSync(directory)).toHaveLength(0);
+  });
+
+  it('never identifies a failed ingestion as a newly acknowledged listing', async () => {
+    const onNew = jest.fn();
+    const offline = jest.fn(async () => { throw new Error('offline'); }) as unknown as typeof fetch;
+    await expect(queueFacebookBatch(target, listings, directory, url, token, offline,
+      undefined, 30_000, 'Facebook', 10, onNew)).rejects.toThrow('offline');
+    expect(onNew).not.toHaveBeenCalled();
+    expect(fs.readdirSync(directory)).toHaveLength(1);
+  });
+
   it('acknowledges local durability before a failed network request', async () => {
     const durable = jest.fn(() => {
       const queued = fs.readdirSync(directory).filter((f) => f.endsWith('.json'));

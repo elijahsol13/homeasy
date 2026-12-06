@@ -5,6 +5,7 @@ import { IngestionService } from '../src/modules/parser/ingestor';
 import { CanonicalShadowService } from '../src/modules/parser/canonical-dedupe';
 import { RepostClusteringService } from '../src/modules/parser/repost-clustering';
 import { LegacyKhmer24BackfillAdapter } from '../src/modules/parser/legacy-khmer24-backfill-adapter';
+import { ListingCandidateBuilder } from '../src/modules/parser/listing-candidates';
 import { assertLegacyPropertiesUnchanged, snapshotLegacyProperties, type LegacyPropertiesSnapshot } from '../src/database/legacy-write-guard';
 
 const HASH_A = '0'.repeat(64);
@@ -16,6 +17,117 @@ describe('Phase 4 shadow ingestion and canonicalization', () => {
 
   beforeEach(() => { db = new DatabaseSync(':memory:'); runMigrations(db); legacyBaseline = snapshotLegacyProperties(db); });
   afterEach(() => { assertLegacyPropertiesUnchanged(db, legacyBaseline); db.close(); });
+
+  it('does not use an unretained Khmer24 indexed body as matching or rental evidence', () => {
+    const repo = new SourceIngestionRepository(db);
+    const source = repo.upsertSource({ sourceType: 'KHMER24', externalSourceId: 'historical-source-evidence', name: 'K24' });
+    const raw = 'House for rent in Siem Reap. 4 bedrooms. Rent $900/month.';
+    const item = repo.upsertSourceItemDetailed(source, {
+      sourceType: 'KHMER24', externalId: '99001',
+      sourceUrl: 'https://www.khmer24.com/en/house-adid-99001', rawText: raw,
+      contentHash: 'historical-display-hash', classification: 'HOUSING_SUPPLY',
+      rawPayload: { sourceType: 'KHMER24', sourceId: 'siem-reap', sourceName: 'Khmer24 Siem Reap',
+        listing: { title: 'House for rent in Siem Reap', description: '4 bedrooms. Rent $900/month.' },
+        listingExtraction: { title_en: 'House for rent', currency: 'USD', offer_type: 'rent' }, photos: [] },
+    }).id;
+    const candidate = new ListingCandidateBuilder(db).build().find(entry => entry.representativeSourceItemId === item)!;
+    expect(candidate).toMatchObject({ normalizedText: '', contentHash: null, price: null });
+    expect(candidate.facts).not.toHaveProperty('bedrooms');
+    expect(candidate.facts).not.toHaveProperty('city');
+    expect(candidate.facts).not.toHaveProperty('category');
+    expect(db.prepare('SELECT raw_text,content_hash FROM source_items WHERE id=?').get(item))
+      .toEqual({ raw_text: raw, content_hash: 'historical-display-hash' });
+  });
+
+  it('uses only the retained original body from the legacy Khmer24 composite for text matching', () => {
+    const repo = new SourceIngestionRepository(db);
+    const source = repo.upsertSource({ sourceType: 'KHMER24', externalSourceId: 'legacy-inventory', name: 'K24 legacy' });
+    const original = 'Apartment for rent in Siem Reap. 2 bedrooms. Rent $350/month.';
+    const composite = `${original}\nGenerated Chreav listing, 4 bedrooms. Rent $900/month.`;
+    const item = repo.upsertSourceItemDetailed(source, {
+      sourceType: 'KHMER24', externalId: 'adid:99002',
+      sourceUrl: 'https://www.khmer24.com/en/apartment-adid-99002', rawText: composite,
+      contentHash: 'legacy-composite-hash', classification: 'HOUSING_SUPPLY',
+      rawPayload: { legacyProperty: { raw_text: original }, listingFacts: { currency: 'USD', offer_type: 'rent' }, photos: [] },
+    }).id;
+    const candidate = new ListingCandidateBuilder(db).build().find(entry => entry.representativeSourceItemId === item)!;
+    expect(candidate).toMatchObject({ contentHash: null, price: 350, facts: { bedrooms: 2, city: 'siem_reap', category: 'apartment' } });
+    expect(candidate.normalizedText).not.toContain('chreav');
+    expect(db.prepare('SELECT raw_text,content_hash FROM source_items WHERE id=?').get(item))
+      .toEqual({ raw_text: composite, content_hash: 'legacy-composite-hash' });
+  });
+
+  it.each(['legacy', 'uncertain'] as const)('excludes unsupported %s Khmer24 facts and codes from cross-source matching', (kind) => {
+    const repo = new SourceIngestionRepository(db);
+    const k24 = repo.upsertSource({ sourceType: 'KHMER24', externalSourceId: 'matching-k24', name: 'K24' });
+    const fb = repo.upsertSource({ sourceType: 'FACEBOOK_GROUP', externalSourceId: 'matching-fb', name: 'FB' });
+    const original = 'Apartment for rent in Siem Reap. 2 bedrooms. Rent $350/month.';
+    const generated = 'House in Chreav. 4 bedrooms. Rent $900/month. Property code FAKE123.';
+    const facts = { title_en: 'House in Chreav', city: 'siem_reap', sangkat: 'Chreav', category: 'house',
+      property_type: 'Private House', bedrooms: 4, price: 900, currency: 'USD', offer_type: 'rent' };
+    const left = repo.upsertSourceItemDetailed(fb, { sourceType: 'FACEBOOK_GROUP', externalId: 'fb-match',
+      rawText: generated, classification: 'HOUSING_SUPPLY', contentHash: 'fb-match', rawPayload: { listingExtraction: facts } }).id;
+    const right = repo.upsertSourceItemDetailed(k24, { sourceType: 'KHMER24', externalId: 'k24-match',
+      rawText: generated, classification: 'HOUSING_SUPPLY', contentHash: 'k24-match',
+      rawPayload: kind === 'legacy' ? { legacyProperty: { raw_text: original }, listingFacts: facts }
+        : { sourceType: 'KHMER24', listing: { title: 'House in Chreav', description: generated, raw_text: generated,
+          is_real_estate: true }, listingExtraction: facts } }).id;
+    for (const id of [left, right]) repo.replaceIdentifiers(id, [{ type: 'PROPERTY_CODE', normalizedValue: 'FAKE123' }]);
+    const evaluation = new CanonicalShadowService(db).evaluateGoldenPairs([{
+      candidateA: `facebook_group:${left}`, candidateB: `khmer24:${right}`, humanLabel: 'DIFFERENT_PROPERTY',
+    }]).pairs[0]!;
+    expect(evaluation.propertyFamilies.IDENTIFIERS).toBe(0);
+    expect(evaluation.propertyFamilies.STRUCTURED).toBe(0);
+    expect(evaluation.listingFamilies.STRUCTURED).toBe(kind === 'legacy' ? 0.05 : 0);
+    // The legacy original legitimately shares the token "month" with FB.
+    expect(evaluation.selectedByProductionRetrieval).toBe(kind === 'legacy');
+    expect(evaluation.decision).toBe('DIFFERENT_PROPERTY');
+    const candidate = new ListingCandidateBuilder(db).build().find(entry => entry.representativeSourceItemId === right)!;
+    expect(candidate.matchingEvidence?.identifiers).toEqual([]);
+    expect(candidate.matchingEvidence?.facts.sangkat).toBeUndefined();
+    expect(candidate.matchingEvidence?.price).toBe(kind === 'legacy' ? 350 : null);
+    expect(candidate.facts.title_en).toBe(facts.title_en);
+    expect(candidate.facts.sangkat).toBe('Chreav');
+  });
+
+  it('retains independently supported legacy property codes, contact and property map evidence', () => {
+    const repo = new SourceIngestionRepository(db);
+    const source = repo.upsertSource({ sourceType: 'KHMER24', externalSourceId: 'legacy-inventory', name: 'K24 legacy' });
+    const map = 'https://www.google.com/maps?q=13.350100,103.856200';
+    const original = `Apartment for rent in Siem Reap. 2 bedrooms. Rent $350/month. Property code SR123.\nLocation: ${map}`;
+    const item = repo.upsertSourceItemDetailed(source, {
+      sourceType: 'KHMER24', externalId: 'adid:99003', rawText: `${original}\nGenerated property code FAKE123`,
+      contentHash: 'legacy-positive-evidence', classification: 'HOUSING_SUPPLY',
+      rawPayload: { legacyProperty: { raw_text: original }, directContact: { phone: '012345678' },
+        listingFacts: { property_code: 'FAKE123', latitude: 13.31, longitude: 103.81 }, photos: [] },
+    }).id;
+    repo.replaceIdentifiers(item, [{ type: 'PROPERTY_CODE', normalizedValue: 'FAKE123' }]);
+    const evidence = new ListingCandidateBuilder(db).build().find(entry => entry.representativeSourceItemId === item)!.matchingEvidence!;
+    expect(evidence.facts).toMatchObject({ property_code: 'SR123', latitude: 13.3501, longitude: 103.8562, maps_url: map });
+    expect(evidence.identifiers).toEqual(expect.arrayContaining([
+      { sourceItemId: item, type: 'PROPERTY_CODE', value: 'SR123' },
+      { sourceItemId: item, type: 'PHONE', value: '+85512345678' },
+      { sourceItemId: item, type: 'MAPS_URL', value: 'https://www.google.com/maps?q=13.350100%2C103.856200' },
+    ]));
+    expect(evidence.identifiers).not.toContainEqual({ sourceItemId: item, type: 'PROPERTY_CODE', value: 'FAKE123' });
+  });
+
+  it('does not treat a landmark link or the Khmer24 administrative centroid as property map evidence', () => {
+    const repo = new SourceIngestionRepository(db);
+    const source = repo.upsertSource({ sourceType: 'KHMER24', externalSourceId: 'legacy-inventory', name: 'K24 legacy' });
+    const original = 'Apartment for rent in Siem Reap. 2 bedrooms. Rent $350/month.\n'
+      + 'Near the market: https://www.google.com/maps?q=13.350100,103.856200\n'
+      + 'Location: https://www.google.com/maps?q=13.35789016603966,103.86067953898747';
+    const item = repo.upsertSourceItemDetailed(source, {
+      sourceType: 'KHMER24', externalId: 'adid:99004', rawText: original,
+      contentHash: 'legacy-negative-map-evidence', classification: 'HOUSING_SUPPLY',
+      rawPayload: { legacyProperty: { raw_text: original }, photos: [] },
+    }).id;
+    const evidence = new ListingCandidateBuilder(db).build().find(entry => entry.representativeSourceItemId === item)!.matchingEvidence!;
+    expect(evidence.facts).not.toHaveProperty('latitude');
+    expect(evidence.facts).not.toHaveProperty('maps_url');
+    expect(evidence.identifiers.filter(entry => entry.type.startsWith('MAPS_'))).toEqual([]);
+  });
 
   it('uses source-verified factual copy for absent canonical editorial while preserving source text', () => {
     const repo = new SourceIngestionRepository(db);

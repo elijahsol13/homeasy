@@ -32,11 +32,12 @@ import type { AlertService } from '../../services/alert.service';
 import type { CityKey, PropertyCategory } from '../../config/settings';
 import type { z } from 'zod';
 import type { SourceIngestionRepository } from '../../database/repositories/source-ingestion.repo';
-import type { IngestionBatchResult, SourceAdapter, SourceRunContext } from './ingestion-contracts';
+import type { IngestionBatchResult, NormalizedSourceItem, SourceAdapter, SourceRunContext } from './ingestion-contracts';
 import { extractDeterministicMetadata } from './deterministic-metadata';
 import type { RepostClusteringService } from './repost-clustering';
 import type { CanonicalShadowService } from './canonical-dedupe';
 import { mergeKnownFacebookPhotoUrls } from './media-identity';
+import { khmer24AcquisitionChanged, sameKhmer24AcquisitionInput } from './khmer24-source-text';
 
 /** Source-confirmed Khmer24 map pins can change without a text or photo edit.
  * Compare the trusted scraper extraction, never AI facts or marketing landmarks. */
@@ -476,11 +477,15 @@ export function normalizeRawToClean(
       : !hasCanonicalFacts && /\b(?:pet friendly|pets allowed)\b/i.test(combinedText)
         ? true
         : null;
-  const landmarkEntries = hasCanonicalFacts ? [] : findLandmarksInText(combinedText, city);
+  const canonicalStringList = (field: string): string[] | null => {
+    const values = canonicalFacts?.[field];
+    return Array.isArray(values) ? values.filter((value): value is string => typeof value === 'string') : null;
+  };
   // Physical landmarks only — marketing claims ("5 min to Pub Street") are kept
   // separate in marketing_landmarks and never feed location/matching logic.
-  const landmarks = landmarkEntries.map((l) => l.canonicalName);
-  const marketingLandmarks = Array.from(new Set(raw.marketing_landmarks || []));
+  const landmarks = Array.from(new Set(canonicalStringList('landmarks') ??
+    (hasCanonicalFacts ? [] : findLandmarksInText(combinedText, city).map(l => l.canonicalName))));
+  const marketingLandmarks = Array.from(new Set(canonicalStringList('marketing_landmarks') ?? raw.marketing_landmarks ?? []));
   const primaryLandmark = landmarks[0] ?? null;
 
   const coords = linkCoords;
@@ -543,7 +548,8 @@ export function normalizeRawToClean(
     latitude,
     longitude,
     property_type: raw.property_type ?? null,
-    amenities: Array.from(new Set([...(raw.amenities ?? []), ...(hasCanonicalFacts ? [] : extractAmenities(combinedText))])),
+    amenities: Array.from(new Set(canonicalStringList('discovered_amenities') ?? canonicalStringList('amenities') ??
+      [...(raw.amenities ?? []), ...(hasCanonicalFacts ? [] : extractAmenities(combinedText))])),
     raw_text: raw.raw_text ?? rawText,
     listing_facts_json: raw.listing_facts_json ?? null,
     parse_warnings: cleanReviewStatus === 'pending' ? [...warnings, 'review_pending'] : warnings,
@@ -568,19 +574,41 @@ export class IngestionService {
   async ingestBatch<T>(adapter: SourceAdapter<T>, context: SourceRunContext): Promise<IngestionBatchResult> {
     if (!this.sourceIngestionRepo) throw new Error('SourceIngestionRepository is required for unified ingestion');
     const repo = this.sourceIngestionRepo;
-    if (context.atomicDbStage && !context.atomicDbStageActive) {
+    if (context.atomicDbStage) {
       if (adapter.processNewOrChanged) {
         throw new Error('atomicDbStage requires an adapter without external processing hooks');
       }
       const prepared: T[] = [];
       for await (const raw of adapter.fetchNewItems(context)) prepared.push(raw);
-      const bufferedAdapter: SourceAdapter<T> = {
-        sourceType: adapter.sourceType,
-        async *fetchNewItems() { yield* prepared; },
-        normalize(raw) { return adapter.normalize(raw); },
-      };
-      return repo.transactionAsync(() => this.ingestBatch(bufferedAdapter, { ...context, atomicDbStageActive: true }));
+      // No event-loop suspension is allowed while this shared connection has an
+      // open savepoint: unrelated writes must not participate in the rollback.
+      return repo.transaction(() => {
+        context.atomicDbReceipt?.check();
+        const batch = this.beginIngestionBatch(adapter, context, repo);
+        for (const raw of prepared) {
+          if (!batch.processItem(raw).next().done) throw new Error('Atomic DB stage attempted asynchronous processing');
+        }
+        const result = batch.finish();
+        context.atomicDbReceipt?.commit(result);
+        return result;
+      });
     }
+    if (context.atomicDbReceipt) throw new Error('A delivery receipt requires atomicDbStage');
+    const batch = this.beginIngestionBatch(adapter, context, repo);
+    for await (const raw of adapter.fetchNewItems(context)) {
+      const steps = batch.processItem(raw);
+      let next = steps.next();
+      while (!next.done) {
+        let enriched: NormalizedSourceItem<T>;
+        try { enriched = await next.value; }
+        catch (error) { next = steps.throw(error); continue; }
+        next = steps.next(enriched);
+      }
+    }
+    return batch.finish();
+  }
+
+  private beginIngestionBatch<T>(adapter: SourceAdapter<T>, context: SourceRunContext, repo: SourceIngestionRepository) {
     const result: IngestionBatchResult = {
       inputItems: 0, processedItems: 0, newSources: 0, newSourceItems: 0,
       updatedSourceItems: 0, unchangedSourceItems: 0, newVersions: 0,
@@ -598,21 +626,47 @@ export class IngestionService {
       },
       dryRun: Boolean(context.dryRun),
     };
-    const runId = context.dryRun ? undefined : repo.createRun(context.runType);
+    const runId = context.dryRun ? undefined : context.retrySourceVersion?.processingRunId ?? repo.createRun(context.runType);
     if (runId !== undefined) result.runId = runId;
     const sourceIds = new Map<string, { id: number; inserted: boolean }>();
     const newSourceKeys = new Set<string>();
     const dryRunItems = new Map<string, string | null>();
     const sourceCounts = new Map<string, { input: number; success: number; failed: number }>();
     const canonicalSourceItemIds = new Set<number>();
-    const observedAt = context.observedAt ?? new Date().toISOString();
+    const attributionSourceItemIds = new Set<number>();
+    const acquisition = context.runType === 'DISCOVERY' && !context.retrySourceVersion
+      && (context.ingestionMethod === 'BRIGHTDATA' || context.ingestionMethod === 'KHMER24_SCRAPER')
+      ? context.acquisition : undefined;
+    const observedAt = acquisition?.acquiredAt ?? context.observedAt ?? new Date().toISOString();
+    const isStaleAcquisition = (state: { lastSeenAt: string } | undefined): boolean => Boolean(
+      acquisition && state && Date.parse(observedAt) <= Date.parse(state.lastSeenAt),
+    );
+    const alreadyAccepted = (state: { id: number; lastSeenAt: string; classification: string | null;
+      contentHash: string | null; mediaHash: string | null } | undefined): boolean => {
+      if (!acquisition || !state || !repo.hasAcceptedAcquisition(state.id, context.ingestionMethod, acquisition.runId)) return false;
+      attributionSourceItemIds.add(state.id);
+      // Resume an interrupted reconciliation only for the current acquisition.
+      if (Date.parse(observedAt) === Date.parse(state.lastSeenAt) && state.classification === 'HOUSING_SUPPLY'
+        && !repo.hasCurrentCanonicalBinding(state.id, state.contentHash, state.mediaHash)) canonicalSourceItemIds.add(state.id);
+      return true;
+    };
+    const acknowledgeStale = (externalId: string, sourceKey: string): void => {
+      const counts = sourceCounts.get(sourceKey) ?? { input: 0, success: 0, failed: 0 };
+      counts.input++;
+      counts.success++;
+      sourceCounts.set(sourceKey, counts);
+      result.processedItems++;
+      result.unchangedSourceItems++;
+      result.items.push({ externalId, sourceKey, status: 'unchanged' });
+    };
 
-    for await (const raw of adapter.fetchNewItems(context)) {
+    const processItem = function* (this: IngestionService, raw: T): Generator<Promise<NormalizedSourceItem<T>>, void, NormalizedSourceItem<T>> {
       result.inputItems++;
       let externalId: string | undefined;
       let sourceKey = '';
       try {
         let item = adapter.normalize(raw);
+        const acquiredPayload = item.raw;
         externalId = item.externalId;
         sourceKey = repo.makeSourceKey(item.sourceIdentity);
         // Account for a known source even when enrichment fails before item persistence.
@@ -624,7 +678,45 @@ export class IngestionService {
         let didProcessChangedItem = false;
         const priorSourceId = repo.findSourceId(sourceKey);
         const priorState = priorSourceId === undefined ? undefined : repo.findSourceItemState(priorSourceId, item.externalId);
+        if (!context.dryRun && (alreadyAccepted(priorState) || isStaleAcquisition(priorState))) {
+          acknowledgeStale(item.externalId, sourceKey);
+          return;
+        }
         const sourceContentChanged = !priorState || priorState.contentHash !== (item.contentHash ?? null);
+        let previousPayload: Record<string, unknown> | null = null;
+        if (priorState && item.sourceIdentity.sourceType === 'KHMER24') {
+          try {
+            const parsed: unknown = JSON.parse(priorState.rawPayloadJson);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) previousPayload = parsed as Record<string, unknown>;
+          } catch { /* A genuine rediscovery can recover malformed historical acquisition. */ }
+        }
+        const sourceAcquisitionChanged = Boolean(priorState && item.sourceIdentity.sourceType === 'KHMER24'
+          && !context.retrySourceVersion && Date.parse(observedAt) >= Date.parse(priorState.lastSeenAt)
+          && khmer24AcquisitionChanged(previousPayload, priorState.rawText, item.raw, item.rawText ?? null));
+        // A raw-only rediscovery can refresh source media without losing a prior successful extraction.
+        if (priorState && !sourceContentChanged && !sourceAcquisitionChanged && priorState.classification && priorState.classification !== 'UNCLASSIFIED'
+          && item.classification === 'UNCLASSIFIED' && !context.retrySourceVersion) {
+          try {
+            const previous = JSON.parse(priorState.rawPayloadJson) as Record<string, unknown>;
+            const incoming = item.raw as Record<string, unknown>;
+            const oldListing = previous.listing as Record<string, unknown> | undefined;
+            const newListing = incoming.listing as Record<string, unknown> | undefined;
+            if (oldListing && newListing && newListing.review_reason === 'LLM extraction unavailable') {
+              const pin = item.sourceIdentity.sourceType === 'KHMER24' && priorState.mediaHash === (item.mediaHash ?? null)
+                ? khmer24MapPin(incoming) : null;
+              item = { ...item, classification: priorState.classification as typeof item.classification,
+                raw: { ...incoming, ...previous, photos: incoming.photos,
+                  listing: { ...newListing, ...oldListing, photos: newListing.photos,
+                    ...(pin ? { latitude: pin.latitude, longitude: pin.longitude, maps_url: newListing.maps_url } : {}) },
+                  // Preserve the incoming verified pin for the same-hash comparison below.
+                  ...(pin ? { listingExtraction: {
+                    ...(previous.listingExtraction as Record<string, unknown> | undefined),
+                    latitude: pin.latitude, longitude: pin.longitude, maps_url: pin.mapsUrl,
+                  } } : {}),
+                } as T };
+            }
+          } catch { /* Historical payloads may be malformed. */ }
+        }
         let facebookPhotoUrlsRefreshed = false;
         if (priorState && !sourceContentChanged && priorState.classification === 'HOUSING_SUPPLY'
           && item.classification === 'HOUSING_SUPPLY'
@@ -640,13 +732,6 @@ export class IngestionService {
           } catch { /* Preserve the normal ingestion path for malformed historical payloads. */ }
         }
         const sourceMediaChanged = !priorState || priorState.mediaHash !== (item.mediaHash ?? null);
-        let previousPayload: Record<string, unknown> | null = null;
-        if (priorState && item.sourceIdentity.sourceType === 'KHMER24') {
-          try {
-            const parsed: unknown = JSON.parse(priorState.rawPayloadJson);
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) previousPayload = parsed as Record<string, unknown>;
-          } catch { /* Treat malformed historical payload as lacking a trusted pin. */ }
-        }
         const oldPin = khmer24MapPin(previousPayload);
         let incomingPin = khmer24MapPin(item.raw);
         // A missing URL alongside the same verified coordinates is a parser
@@ -690,15 +775,15 @@ export class IngestionService {
           const contentChanged = !existing || existing.contentHash !== (item.contentHash ?? null);
           const mediaChanged = !existing || existing.mediaHash !== (item.mediaHash ?? null);
           const needsRetry = Boolean(existing && (existing.classification === 'UNCLASSIFIED' || existing.classification == null));
-          if (existing && !contentChanged && mediaChanged) {
+          if (existing && !contentChanged && !sourceAcquisitionChanged && mediaChanged) {
             let previous: unknown = {};
             try { previous = JSON.parse(existing.rawPayloadJson || '{}'); } catch { /* keep incoming payload */ }
             if (previous && typeof previous === 'object' && item.raw && typeof item.raw === 'object') {
               item = { ...item, raw: { ...(previous as Record<string, unknown>), ...(item.raw as Record<string, unknown>) } as T };
             }
-          } else if (contentChanged || needsRetry) {
+          } else if (contentChanged || sourceAcquisitionChanged || needsRetry) {
             const status = !existing ? 'new' : needsRetry && !contentChanged ? 'retry' : 'changed';
-            item = await adapter.processNewOrChanged(raw, item, { status, contentChanged, mediaChanged, run: context });
+            item = yield adapter.processNewOrChanged(raw, item, { status, contentChanged, mediaChanged, run: context });
             didProcessChangedItem = true;
           }
         }
@@ -756,19 +841,59 @@ export class IngestionService {
           result.newVersions += Number(preview !== 'unchanged');
           result.items.push({ externalId: item.externalId, sourceKey, status: preview });
           if (source.inserted) newSourceKeys.add(sourceKey);
-          continue;
+          return;
         }
 
         const outcome = repo.transaction(() => {
+          // Recheck inside the write transaction: an asynchronous extraction can
+          // finish after a more recent acquisition has already been accepted.
+          const currentSourceId = repo.findSourceId(sourceKey);
+          const current = currentSourceId === undefined ? undefined : repo.findSourceItemState(currentSourceId, item.externalId);
+          if (alreadyAccepted(current) || isStaleAcquisition(current)) return null;
+          if (context.retrySourceVersion) {
+            const expected = context.retrySourceVersion;
+            if (expected.claimToken && !repo.hasSavedRetryClaim(expected.id, expected.claimToken)) {
+              throw new Error('Saved listing retry claim expired');
+            }
+            const current = existingSourceId === undefined ? undefined : repo.findSourceItemState(existingSourceId, item.externalId);
+            if (!current || current.id !== expected.id || current.contentHash !== expected.contentHash ||
+                current.mediaHash !== expected.mediaHash || current.rawPayloadJson !== expected.payload ||
+                (item.contentHash ?? null) !== expected.contentHash || (item.mediaHash ?? null) !== expected.mediaHash ||
+                (current.classification !== 'UNCLASSIFIED' && current.classification !== null)) {
+              throw new Error('Saved source changed during extraction');
+            }
+          }
           const resolvedSource = repo.upsertSourceDetailed(item.sourceIdentity);
           sourceIds.set(sourceKey, resolvedSource);
           const upsert = repo.upsertSourceItemDetailed(resolvedSource.id, sourceItemInput, observedAt,
-            verifiedMapChanged ? incomingPin ?? undefined : undefined, facebookPhotoUrlsRefreshed);
+            verifiedMapChanged ? incomingPin ?? undefined : undefined, facebookPhotoUrlsRefreshed, Boolean(context.retrySourceVersion));
+          const identicalBrightDataInput = acquisition && context.ingestionMethod === 'BRIGHTDATA' && current
+            && current.contentHash !== null && current.contentHash === (item.contentHash ?? null)
+            && current.mediaHash === (item.mediaHash ?? null) && current.rawText === (item.rawText ?? null);
+          let identicalKhmer24Input = false;
+          if (acquisition && context.ingestionMethod === 'KHMER24_SCRAPER' && current
+            && item.sourceIdentity.sourceType === 'KHMER24'
+            && current.contentHash === (item.contentHash ?? null)
+            && current.mediaHash === (item.mediaHash ?? null) && current.rawText === (item.rawText ?? null)) {
+            try {
+              const persisted = repo.findSourceItemState(resolvedSource.id, item.externalId);
+              const previous: unknown = JSON.parse(current.rawPayloadJson);
+              identicalKhmer24Input = Boolean(persisted && persisted.rawText === current.rawText
+                && sameKhmer24AcquisitionInput(previous, acquiredPayload, current.rawText)
+                && sameKhmer24AcquisitionInput(previous, JSON.parse(persisted.rawPayloadJson), current.rawText));
+            } catch { /* Malformed historical payloads cannot establish equivalent acquisition input. */ }
+          }
+          if (current && (context.retrySourceVersion || identicalBrightDataInput || identicalKhmer24Input)) {
+            repo.resolveAcquisitionRevision(upsert.id, current.inputRevision);
+          }
+          if (acquisition && runId !== undefined) {
+            repo.recordAcquisition(runId, acquisition.runId, context.ingestionMethod, observedAt, upsert);
+          }
           if (!upsert.unchanged) {
             repo.replaceIdentifiers(upsert.id, identifiers);
             result.mutationReport.directWrites.identifierSetsReplaced++;
           }
-          repo.recordNaturalRediscovery(upsert.id, observedAt);
+          if (!context.retrySourceVersion) repo.recordNaturalRediscovery(upsert.id, observedAt);
           if (sourceContentChanged && item.rawText) repo.recordExplicitAvailabilityEdit(upsert.id, item.rawText, observedAt);
           if (upsert.newVersion || didProcessChangedItem) for (const aiResult of item.aiResults ?? []) {
             const label = `${aiResult.provider ?? 'unknown'}/${aiResult.model ?? 'unknown'}`;
@@ -777,6 +902,11 @@ export class IngestionService {
           }
           return { upsert, source: resolvedSource };
         });
+        if (!outcome) {
+          acknowledgeStale(item.externalId, sourceKey);
+          return;
+        }
+        if (acquisition || context.retrySourceVersion) attributionSourceItemIds.add(outcome.upsert.id);
         sourceIds.set(sourceKey, outcome.source);
         result.mutationReport.directWrites.sourceItemsCreated += Number(outcome.upsert.inserted);
         result.mutationReport.directWrites.sourceItemsChanged += Number(outcome.upsert.updated);
@@ -793,6 +923,7 @@ export class IngestionService {
         }
         const hasCurrentBinding = repo.hasCurrentCanonicalBinding(outcome.upsert.id,item.contentHash??null,item.mediaHash??null);
         if (this.canonicalShadowService && (sourceContentChanged || sourceMediaChanged || verifiedMapChanged
+          || outcome.upsert.updated
           || facebookPhotoUrlsRefreshed || (eligibleForRepost && !hasCurrentBinding))) {
           canonicalSourceItemIds.add(outcome.upsert.id);
         }
@@ -824,45 +955,59 @@ export class IngestionService {
         }
         result.items.push({ externalId: externalId ?? 'unknown', sourceKey, status: 'error' });
       }
-    }
+    }.bind(this);
 
-    if (this.canonicalShadowService && canonicalSourceItemIds.size > 0) {
-      const canonical = this.canonicalShadowService.reconcileSourceItemsScoped([...canonicalSourceItemIds], observedAt);
-      result.scopedCanonicalRuns++;
-      result.incrementalCanonicalItems += canonical.processed;
-      result.occurrencesAttached += canonical.occurrencesAttached;
-      result.canonicalBindingsUpdated += canonical.bindingsUpdated;
-      result.repurposedBindingsClosed += canonical.repurposed;
-      result.needsGlobalCanonicalMatch += canonical.needsGlobalMatch;
-      result.canonicalInconsistencies += canonical.inconsistencies.length;
-      for (const key of Object.keys(result.mutationReport.reconciliationWrites) as Array<keyof typeof result.mutationReport.reconciliationWrites>) {
-        result.mutationReport.reconciliationWrites[key] += canonical.mutationReport[key];
+    const finish = (): IngestionBatchResult => {
+      const canonicalService = this.canonicalShadowService;
+      const canonical = canonicalService && (canonicalSourceItemIds.size > 0 || attributionSourceItemIds.size > 0)
+        ? repo.transaction(() => {
+          const before = attributionSourceItemIds.size > 0 ? repo.canonicalCreationWatermarks() : undefined;
+          const reconciliation = canonicalSourceItemIds.size > 0
+            ? canonicalService.reconcileSourceItemsScoped([...canonicalSourceItemIds], observedAt) : undefined;
+          if (before) repo.recordAcquisitionBindings([...attributionSourceItemIds], before);
+          return reconciliation;
+        }) : undefined;
+      if (canonical) {
+        result.scopedCanonicalRuns++;
+        result.incrementalCanonicalItems += canonical.processed;
+        result.occurrencesAttached += canonical.occurrencesAttached;
+        result.canonicalBindingsUpdated += canonical.bindingsUpdated;
+        result.repurposedBindingsClosed += canonical.repurposed;
+        result.needsGlobalCanonicalMatch += canonical.needsGlobalMatch;
+        result.canonicalInconsistencies += canonical.inconsistencies.length;
+        for (const key of Object.keys(result.mutationReport.reconciliationWrites) as Array<keyof typeof result.mutationReport.reconciliationWrites>) {
+          result.mutationReport.reconciliationWrites[key] += canonical.mutationReport[key];
+        }
+        result.mutationReport.existingCanonicalObjectsMutated.push(...canonical.mutationReport.existingCanonicalObjectsMutated);
+        result.mutationReport.unexpectedGlobalWrites += canonical.mutationReport.unexpectedGlobalWrites;
+        result.mutationReport.diagnostics = canonical.mutationReport.diagnostics;
       }
-      result.mutationReport.existingCanonicalObjectsMutated.push(...canonical.mutationReport.existingCanonicalObjectsMutated);
-      result.mutationReport.unexpectedGlobalWrites += canonical.mutationReport.unexpectedGlobalWrites;
-      result.mutationReport.diagnostics = canonical.mutationReport.diagnostics;
-    }
-    if (context.atomicDbStageActive && result.errors.length > 0) {
-      throw new Error(`Atomic discovery DB stage rejected ${result.errors.length} failed item(s)`);
-    }
-    result.newSources = newSourceKeys.size;
-    if (runId !== undefined) {
-      for (const [sourceKey, source] of sourceIds) {
-        const counts = sourceCounts.get(sourceKey) ?? { input: 0, success: 0, failed: 0 };
-        repo.addRunSourceCounts(runId, source.id, context.ingestionMethod, counts);
+      if (context.atomicDbStage && result.errors.length > 0) {
+        throw new Error(`Atomic discovery DB stage rejected ${result.errors.length} failed item(s)`);
       }
-      repo.finishRun(runId, { input: result.inputItems, processed: result.processedItems,
-        success: [...sourceCounts.values()].reduce((total, counts) => total + counts.success, 0),
-        failed: result.errors.length });
-      const liveProvider = context.runType === 'DISCOVERY'
-        ? context.ingestionMethod === 'BRIGHTDATA' ? 'BRIGHTDATA'
-          : context.ingestionMethod === 'KHMER24_SCRAPER' ? 'KHMER24' : null
-        : null;
-      if (liveProvider) repo.recordProviderUsage({ provider: liveProvider, operation: 'DISCOVERY',
-        requestedItems: result.inputItems, returnedItems: result.processedItems, failedItems: result.errors.length,
-        records: result.inputItems, processingRunId: runId });
-    }
-    return result;
+      result.newSources = newSourceKeys.size;
+      if (runId !== undefined) {
+        for (const [sourceKey, source] of sourceIds) {
+          const counts = sourceCounts.get(sourceKey) ?? { input: 0, success: 0, failed: 0 };
+          repo.addRunSourceCounts(runId, source.id, context.ingestionMethod, counts);
+        }
+        repo.finishRun(runId, { input: result.inputItems, processed: result.processedItems,
+          success: [...sourceCounts.values()].reduce((total, counts) => total + counts.success, 0),
+          failed: result.errors.length });
+        const liveProvider = context.runType === 'DISCOVERY'
+          ? context.ingestionMethod === 'BRIGHTDATA' ? 'BRIGHTDATA'
+            : context.ingestionMethod === 'KHMER24_SCRAPER' ? 'KHMER24' : null
+          : null;
+        if (liveProvider) repo.recordProviderUsage({ provider: liveProvider, operation: 'DISCOVERY',
+          requestedItems: result.inputItems, returnedItems: result.processedItems, failedItems: result.errors.length,
+          records: result.inputItems, processingRunId: runId });
+      }
+      if (context.retrySourceVersion?.claimToken && !context.dryRun) {
+        repo.completeSavedRetry(context.retrySourceVersion.id, context.retrySourceVersion.claimToken);
+      }
+      return result;
+    };
+    return { processItem, finish };
   }
 
   /**

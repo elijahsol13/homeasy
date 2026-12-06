@@ -72,7 +72,7 @@ const K24_DEAD_MARKERS = [
   /page not found/i,
   /oops!.*not found/i,
 ];
-const K24_CHALLENGE_MARKER = /just a moment|attention required|cf-chl-|cloudflare/i;
+const K24_CHALLENGE_MARKER = /just a moment|attention required|cf-chl-|cloudflare|<(?:title|body|h1)\b[^>]*>\s*access denied\b/i;
 
 type ErrorFields = Record<string, unknown>;
 
@@ -240,36 +240,99 @@ function parsePrice(value: unknown): number | undefined {
 export function khmer24PublishedAt(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const date = value.trim();
-  if (!/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)?$/.test(date)) return undefined;
+  const parts = /^(\d{4})-(\d{2})-(\d{2})(?:[ T]([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:Z|[+-]\d{2}:\d{2})?)?$/.exec(date);
+  if (!parts) return undefined;
+  const year = Number(parts[1]);
+  const month = Number(parts[2]);
+  const day = Number(parts[3]);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const monthLengths = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (month < 1 || month > 12 || day < 1 || day > monthLengths[month - 1]) return undefined;
   return Number.isFinite(Date.parse(date)) ? date : undefined;
 }
 
 /** Nuxt's detail payload holds the ORIGINAL publication date separately from
  * renew_date, which may be an automatic bump and must not reset freshness. */
-function khmer24DetailPost(payload: string, url: string): {
+type Khmer24DetailPost = {
   post: Record<string, unknown>; resolve: (value: unknown) => unknown;
-} | null {
+};
+
+function khmer24DetailPosts(payload: string, url: string): Khmer24DetailPost[] {
   const adId = /-adid-(\d+)(?:\/?(?:[?#]|$))/.exec(url)?.[1];
-  if (!adId || !payload) return null;
+  if (!adId || !payload) return [];
   try {
     const nodes: unknown = JSON.parse(payload);
-    if (!Array.isArray(nodes)) return null;
+    if (!Array.isArray(nodes)) return [];
     const resolve = (value: unknown): unknown => typeof value === 'number' &&
       Number.isSafeInteger(value) && value >= 0 && value < nodes.length ? nodes[value] : value;
+    const matches: Khmer24DetailPost[] = [];
     for (const node of nodes) {
       if (!node || typeof node !== 'object' || Array.isArray(node)) continue;
       const post = node as Record<string, unknown>;
-      if (String(resolve(post.id)) !== adId ||
+      if (typeof post.id === 'number' && (!Number.isSafeInteger(post.id) || post.id < 0 || post.id >= nodes.length)) continue;
+      const id = resolve(post.id);
+      if ((typeof id !== 'string' && !(typeof id === 'number' && Number.isSafeInteger(id) && id > 0)) || String(id) !== adId ||
           !('posted_date' in post || 'renew_date' in post || 'photos' in post || 'specs' in post)) continue;
-      return { post, resolve };
+      matches.push({ post, resolve });
     }
+    return matches;
   } catch { /* Invalid or missing Nuxt detail payload. */ }
-  return null;
+  return [];
 }
 
 export function khmer24OriginalPostedAt(payload: string, url: string): string | undefined {
-  const detail = khmer24DetailPost(payload, url);
-  return detail ? khmer24PublishedAt(detail.resolve(detail.post.posted_date)) : undefined;
+  let selected: string | undefined;
+  for (const detail of khmer24DetailPosts(payload, url)) {
+    const value = detail.resolve(detail.post.posted_date);
+    if (value === undefined || value === null) continue;
+    const date = khmer24PublishedAt(value);
+    if (!date) throw new Error(`Khmer24 detail invalid original posted_date: ${url}`);
+    if (selected !== undefined && khmer24OriginalTimeMs(selected) !== khmer24OriginalTimeMs(date)) {
+      throw new Error(`Khmer24 detail conflicting original posted_date: ${url}`);
+    }
+    selected ??= date;
+  }
+  return selected;
+}
+
+/** Keep only complete, identity-bound source galleries in their original order. */
+export function khmer24DetailGallery(payload: string, url: string, productImages: unknown[]): string[] {
+  const validate = (photos: unknown, source: string): string[] => {
+    if (photos === undefined || photos === null) return [];
+    if (!Array.isArray(photos)) throw new Error(`Khmer24 ${source} gallery is not an array: ${url}`);
+    return photos.map(photo => {
+      if (typeof photo === 'string' && photo.trim() === photo) {
+        try {
+          const image = new URL(photo);
+          if (image.protocol === 'https:' && image.hostname === 'images.khmer24.co' &&
+              !image.username && !image.password && !image.port && image.pathname !== '/') return photo;
+        } catch { /* Reject invalid URLs without retaining a partial gallery. */ }
+      }
+      throw new Error(`Khmer24 ${source} gallery contains an invalid photo: ${url}`);
+    });
+  };
+  const reconcile = (representations: unknown[], source: string): string[] => {
+    let selected: string[] | undefined;
+    for (const representation of representations) {
+      if (representation === undefined || representation === null) continue;
+      const gallery = validate(representation, source);
+      if (selected && (selected.length !== gallery.length || selected.some((photo, index) => photo !== gallery[index]))) {
+        throw new Error(`Khmer24 ${source} gallery mismatch between matching records: ${url}`);
+      }
+      selected = gallery;
+    }
+    return selected ?? [];
+  };
+  const nuxt = reconcile(khmer24DetailPosts(payload, url).map(detail => {
+    const photos = detail.resolve(detail.post.photos);
+    return Array.isArray(photos) ? photos.map(detail.resolve) : photos;
+  }), 'Nuxt');
+  const product = reconcile(productImages.map(images => typeof images === 'string' ? [images] : images), 'Product');
+  if (nuxt.length && product.length && (nuxt.length !== product.length ||
+      nuxt.some((photo, index) => photo !== product[index]))) {
+    throw new Error(`Khmer24 gallery mismatch between identity-bound sources: ${url}`);
+  }
+  return product.length ? product : nuxt;
 }
 
 /** Source timestamps without an offset are local Cambodian time (UTC+07). */
@@ -345,7 +408,7 @@ function propertyPinFromMapsLink(url: string): { latitude: number; longitude: nu
 export function khmer24SourceLocation(
   payload: string, url: string, city: Khmer24HttpTarget['city'], description = '',
 ): SourceGeo {
-  const detail = khmer24DetailPost(payload, url);
+  const detail = khmer24DetailPosts(payload, url)[0];
   const resolve = detail?.resolve ?? ((value: unknown) => value);
   const post = detail?.post ?? {};
   const asRecord = (value: unknown): Record<string, unknown> => {
@@ -409,6 +472,12 @@ export function khmer24SourceLocation(
   };
 }
 
+export function khmer24SellerAddress(streetAddress: unknown, addressLocality: unknown): string | undefined {
+  const street = typeof streetAddress === 'string' ? streetAddress.trim() : '';
+  const locality = typeof addressLocality === 'string' ? addressLocality.trim() : '';
+  return street || locality || undefined;
+}
+
 export function parseKhmer24DetailHtml(
   html: string,
   url: string,
@@ -424,7 +493,7 @@ export function parseKhmer24DetailHtml(
       for (const value of items) {
         if (!value || typeof value !== 'object') continue;
         const item = value as Record<string, unknown>;
-        if (item['@type'] !== 'Product' || !item.name) continue;
+        if (item['@type'] !== 'Product' || typeof item.name !== 'string' || !item.name.trim()) continue;
         const offer = item.offers && typeof item.offers === 'object'
           ? item.offers as Record<string, unknown>
           : {};
@@ -434,22 +503,25 @@ export function parseKhmer24DetailHtml(
         const address = seller.address && typeof seller.address === 'object'
           ? seller.address as Record<string, unknown>
           : {};
+        const sellerAddress = khmer24SellerAddress(address.streetAddress, address.addressLocality);
         const phones = Array.isArray(seller.telephone)
           ? seller.telephone.map(String)
           : seller.telephone ? [String(seller.telephone)] : [];
         const images = Array.isArray(item.image) ? item.image.map(String) : item.image ? [String(item.image)] : [];
         const phone = phones.find((entry: string) => !entry.toUpperCase().includes('X')) ?? phones[0];
-        const description = String(item.description ?? '');
+        const rawText = typeof item.description === 'string' ? item.description : undefined;
+        const description = rawText ?? '';
         const sourceLocation = khmer24SourceLocation(nuxtPayload, url, target.city, description);
         const postedAt = originalPostedAt ?? khmer24PublishedAt(item.datePublished)
           ?? khmer24PublishedAt($('meta[property="article:published_time"]').attr('content'))
           ?? khmer24PublishedAt($('meta[itemprop="datePublished"]').attr('content'))
           ?? khmer24PublishedAt($('meta[name="datePublished"]').attr('content'));
         return {
-          title: String(item.name),
-          source_title: String(item.name),
+          title: item.name,
+          source_title: item.name,
           description,
-          raw_text: description,
+          raw_text: rawText,
+          source_text_origin: 'khmer24_json_ld_product',
           price: parsePrice(offer.price),
           source_price: parsePrice(offer.price),
           ...(parsePrice(offer.price) ? {
@@ -460,7 +532,10 @@ export function parseKhmer24DetailHtml(
           currency: offer.priceCurrency === 'KHR' ? 'KHR' : 'USD',
           type: target.type ?? 'rent',
           category: target.category,
-          location: String(address.streetAddress ?? address.addressLocality ?? '') || undefined,
+          location: sellerAddress,
+          source_location: sellerAddress,
+          source_location_origin: sellerAddress
+            ? 'khmer24_json_ld_seller_address' as const : undefined,
           city: target.city,
           photos: images,
           phone: phone || undefined,

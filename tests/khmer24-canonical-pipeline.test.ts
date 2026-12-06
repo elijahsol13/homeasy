@@ -117,7 +117,7 @@ describe('Khmer24 raw listing → canonical ingestion → public API', () => {
     const detail = await app.inject({ method: 'GET', url: `/api/v1/properties/${listing.public_ref}` });
     expect(detail.statusCode).toBe(200);
     expect(detail.json()).toMatchObject({ bedrooms: 3, bathrooms: 3, minLeaseMonths: 12, postedAt: null });
-    expect([...detail.json().photos].sort()).toEqual([...photos].sort());
+    expect(detail.json().photos).toEqual(photos);
     const map = await app.inject({ method: 'GET', url: '/api/v1/properties/map' });
     expect(map.statusCode).toBe(200);
     expect(map.json().markers.length).toBeGreaterThan(0);
@@ -126,11 +126,18 @@ describe('Khmer24 raw listing → canonical ingestion → public API', () => {
     const again = await ingest(raw, classifyKhmer24Listing(raw), '2026-10-16T01:00:00Z');
     expect(again).toMatchObject({ unchangedSourceItems: 1, newVersions: 0, errors: [] });
     expect(db.prepare('SELECT COUNT(*) n FROM canonical_listings').get()).toEqual({ n: 1 });
+    const reordered = [...photos].reverse();
+    const edited = { ...raw, photos: [...reordered, reordered[0]] };
+    const updated = await ingest(edited, classifyKhmer24Listing(edited), '2026-10-16T02:00:00Z');
+    expect(updated).toMatchObject({ newVersions: 1, errors: [] });
+    expect((await app.inject({ method: 'GET', url: `/api/v1/properties/${listing.public_ref}` })).json().photos).toEqual(reordered);
   });
 
   it('preserves a Khmer24 property pin through canonical ingestion, public detail, list and map', async () => {
     const raw = rawListing('901020', {
       title: 'Villa with source-confirmed location 901020',
+      source_title: 'House for rent in Wat Bo 901020',
+      source_text_origin: 'khmer24_json_ld_product',
       latitude: 13.358721,
       longitude: 103.857632,
       maps_url: 'https://www.google.com/maps?q=13.358721,103.857632',
@@ -176,6 +183,7 @@ describe('Khmer24 raw listing → canonical ingestion → public API', () => {
   it('keeps district-only Khmer24 listings approximate in detail, list and map', async () => {
     const raw = rawListing('901021', {
       title: 'District-only Khmer24 villa 901021',
+      source_title: 'Villa for rent in Sala Kamreuk, Siem Reap',
       location: 'Sala Kamreuk',
       is_real_estate: true,
       listing_facts_json: JSON.stringify({
@@ -201,6 +209,33 @@ describe('Khmer24 raw listing → canonical ingestion → public API', () => {
     ]));
     expect(map.json().markers.some((marker: { isExact: boolean; publicRef?: string }) =>
       marker.isExact && marker.publicRef === listing.public_ref)).toBe(false);
+  });
+
+  it('does not publish seller or derived districts as administrative evidence', async () => {
+    const raw = rawListing('901022', {
+      title: 'House in Chreav',
+      source_title: 'House for rent in Siem Reap',
+      raw_text: 'House for rent in Siem Reap, $450 per month. Agency office in Chreav.',
+      location: 'Chreav',
+      source_location: 'Chreav', source_location_origin: 'khmer24_json_ld_seller_address',
+      is_real_estate: true,
+      listing_facts_json: JSON.stringify({
+        offer_type: 'rent', category: 'house', city: 'siem_reap', sangkat: 'Chreav', explicit_location: 'Chreav, Siem Reap',
+      }),
+    });
+    expect(await ingest(raw, classifyKhmer24Listing(raw))).toMatchObject({ newSourceItems: 1, errors: [] });
+    const listing = db.prepare('SELECT id,public_ref,sangkat,explicit_location FROM canonical_listings').get() as {
+      id: number; public_ref: string; sangkat: string | null; explicit_location: string | null;
+    };
+    expect(listing.sangkat).toBeNull();
+    expect(listing.explicit_location).toBeNull();
+    db.prepare("UPDATE canonical_listing_moderation SET review_status='approved' WHERE listing_id=?").run(listing.id);
+    const list = await app.inject({ method: 'GET', url: '/api/v1/properties' });
+    expect(list.json().items[0]).toMatchObject({ publicRef: listing.public_ref, locationKey: null, coordinatePrecision: 'city' });
+    const detail = await app.inject({ method: 'GET', url: `/api/v1/properties/${listing.public_ref}` });
+    expect(detail.json()).toMatchObject({ locationKey: null, coordinatePrecision: 'city' });
+    const map = await app.inject({ method: 'GET', url: '/api/v1/properties/map' });
+    expect(map.json().markers).toEqual(expect.arrayContaining([expect.objectContaining({ coordinatePrecision: 'city', isExact: false })]));
   });
 
   it('quarantines a sale mistakenly found in the rent category when explicitly rejected by enrichment', async () => {

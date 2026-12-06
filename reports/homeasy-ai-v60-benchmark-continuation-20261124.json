@@ -1,0 +1,669 @@
+{
+  "date": "2026-11-24",
+  "release": "25714dea1e94e1dca5d973237f2605a8cdd9f3e5",
+  "fixture": "reports/homeasy-ai-extraction-stage4-gold-20261023.json",
+  "fixture_records": 37,
+  "fixture_gold_facts": 71,
+  "offline_hashes_matched": 37,
+  "previous_report": "homeasy-ai-v60-benchmark-20261124.json",
+  "totals": {
+    "attempts": 73,
+    "typed_valid": 50,
+    "http_503": 19,
+    "http_429": 0,
+    "schema_invalid": 3,
+    "gold_correct": 88,
+    "gold_checked": 88,
+    "distinct_ids_attempted": 37,
+    "distinct_ids_typed_valid": 37,
+    "interrupted_unresolved": 1,
+    "valid_without_gold_or_latency": 2,
+    "distinct_scored_ids": 35,
+    "distinct_gold_facts_checked": 68,
+    "distinct_gold_facts_correct": 68
+  },
+  "models": {
+    "gemini-3.1-flash-lite": {
+      "attempts": 13,
+      "typed_valid": 7,
+      "http_503": 3,
+      "http_429": 0,
+      "schema_invalid": 2,
+      "gold_correct": 8,
+      "gold_checked": 8,
+      "median_valid_latency_ms": 7644,
+      "valid_latency_range_ms": [
+        7121,
+        41789
+      ],
+      "distinct_ids_attempted": 12,
+      "interrupted_unresolved": 1,
+      "valid_without_gold_or_latency": 2
+    },
+    "gemini-3.5-flash-lite": {
+      "attempts": 43,
+      "typed_valid": 35,
+      "http_503": 7,
+      "http_429": 0,
+      "schema_invalid": 1,
+      "gold_correct": 68,
+      "gold_checked": 68,
+      "median_valid_latency_ms": 1814,
+      "valid_latency_range_ms": [
+        1410,
+        8660
+      ],
+      "distinct_ids_attempted": 35
+    },
+    "gemini-3.6-flash": {
+      "attempts": 5,
+      "typed_valid": 4,
+      "http_503": 1,
+      "http_429": 0,
+      "schema_invalid": 0,
+      "gold_correct": 6,
+      "gold_checked": 6,
+      "median_valid_latency_ms": 69782.5,
+      "valid_latency_range_ms": [
+        15011,
+        74131
+      ],
+      "distinct_ids_attempted": 5
+    },
+    "gemini-3.8-flash": {
+      "attempts": 2,
+      "typed_valid": 0,
+      "http_503": 2,
+      "http_429": 0,
+      "schema_invalid": 0,
+      "gold_correct": 0,
+      "gold_checked": 0,
+      "median_valid_latency_ms": null,
+      "valid_latency_range_ms": null,
+      "distinct_ids_attempted": 2
+    },
+    "gemini-4-hydrogen": {
+      "attempts": 7,
+      "typed_valid": 4,
+      "http_503": 3,
+      "http_429": 0,
+      "schema_invalid": 0,
+      "gold_correct": 6,
+      "gold_checked": 6,
+      "median_valid_latency_ms": 6367.5,
+      "valid_latency_range_ms": [
+        4428,
+        8665
+      ],
+      "distinct_ids_attempted": 7
+    },
+    "gemma-4-26b-a4b-it": {
+      "attempts": 1,
+      "typed_valid": 0,
+      "http_503": 1,
+      "http_429": 0,
+      "schema_invalid": 0,
+      "gold_correct": 0,
+      "gold_checked": 0,
+      "median_valid_latency_ms": null,
+      "valid_latency_range_ms": null,
+      "distinct_ids_attempted": 1
+    },
+    "gemma-4-31b-it": {
+      "attempts": 2,
+      "typed_valid": 0,
+      "http_503": 2,
+      "http_429": 0,
+      "schema_invalid": 0,
+      "gold_correct": 0,
+      "gold_checked": 0,
+      "median_valid_latency_ms": null,
+      "valid_latency_range_ms": null,
+      "distinct_ids_attempted": 2
+    }
+  },
+  "continuation_batches": [
+    {
+      "batch": "a",
+      "model": "gemini-3.5-flash-lite",
+      "attempts": 6,
+      "gold_correct": 10,
+      "gold_checked": 10
+    },
+    {
+      "batch": "b",
+      "model": "gemini-4-hydrogen",
+      "attempts": 1,
+      "gold_correct": 0,
+      "gold_checked": 0
+    },
+    {
+      "batch": "c",
+      "model": "gemini-3.1-flash-lite",
+      "attempts": 4,
+      "gold_correct": 7,
+      "gold_checked": 7
+    },
+    {
+      "batch": "d",
+      "model": "gemini-3.5-flash-lite",
+      "attempts": 1,
+      "gold_correct": 0,
+      "gold_checked": 0
+    },
+    {
+      "batch": "f",
+      "model": "gemini-3.8-flash",
+      "attempts": 1,
+      "gold_correct": 0,
+      "gold_checked": 0
+    },
+    {
+      "batch": "g",
+      "model": "gemini-3.5-flash-lite",
+      "attempts": 4,
+      "gold_correct": 6,
+      "gold_checked": 6
+    },
+    {
+      "batch": "h",
+      "model": "gemini-3.5-flash-lite",
+      "attempts": 1,
+      "gold_correct": 0,
+      "gold_checked": 0
+    },
+    {
+      "batch": "i",
+      "model": "gemini-4-hydrogen",
+      "attempts": 1,
+      "gold_correct": 0,
+      "gold_checked": 0
+    },
+    {
+      "batch": "j",
+      "model": "gemini-3.5-flash-lite",
+      "attempts": 1,
+      "gold_correct": 0,
+      "gold_checked": 0
+    },
+    {
+      "batch": "k",
+      "model": "gemini-3.1-flash-lite",
+      "attempts": 1,
+      "gold_correct": 0,
+      "gold_checked": 0
+    },
+    {
+      "batch": "l",
+      "model": "gemma-4-31b-it",
+      "attempts": 1,
+      "gold_correct": 0,
+      "gold_checked": 0
+    },
+    {
+      "batch": "m",
+      "model": "gemini-3.5-flash-lite",
+      "attempts": 7,
+      "gold_correct": 11,
+      "gold_checked": 11
+    },
+    {
+      "batch": "n",
+      "model": "gemini-3.1-flash-lite",
+      "attempts": 1,
+      "gold_correct": 0,
+      "gold_checked": 0
+    },
+    {
+      "batch": "o",
+      "model": "gemini-3.5-flash-lite",
+      "attempts": 5,
+      "gold_correct": 9,
+      "gold_checked": 9
+    }
+  ],
+  "attempts": [
+    {
+      "id": 3,
+      "source": "Facebook",
+      "latencyMs": 1824,
+      "inputTokens": 2648,
+      "outputTokens": 452,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 71,
+      "source": "Facebook",
+      "latencyMs": 1762,
+      "inputTokens": 2968,
+      "outputTokens": 424,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 134,
+      "source": "Facebook",
+      "latencyMs": 1585,
+      "inputTokens": 2567,
+      "outputTokens": 367,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 181,
+      "source": "Facebook",
+      "latencyMs": 1943,
+      "inputTokens": 2956,
+      "outputTokens": 436,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 251,
+      "source": "Facebook",
+      "latencyMs": 2025,
+      "inputTokens": 2617,
+      "outputTokens": 422,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 293,
+      "source": "Facebook",
+      "model": "gemini-3.5-flash-lite",
+      "status": "http_503"
+    },
+    {
+      "id": 293,
+      "source": "Facebook",
+      "model": "gemini-4-hydrogen",
+      "status": "http_503"
+    },
+    {
+      "id": 293,
+      "source": "Facebook",
+      "latencyMs": 7121,
+      "inputTokens": 2611,
+      "outputTokens": 1397,
+      "model": "gemini-3.1-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 339,
+      "source": "Facebook",
+      "latencyMs": 7644,
+      "inputTokens": 2701,
+      "outputTokens": 1430,
+      "model": "gemini-3.1-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 402,
+      "source": "Facebook",
+      "latencyMs": 41789,
+      "inputTokens": 2802,
+      "outputTokens": 1327,
+      "model": "gemini-3.1-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 4052,
+      "source": "Facebook",
+      "latencyMs": 7424,
+      "inputTokens": 2640,
+      "outputTokens": 1888,
+      "model": "gemini-3.1-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 9889,
+      "source": "Khmer24",
+      "model": "gemini-3.5-flash-lite",
+      "status": "http_503"
+    },
+    {
+      "id": 6954,
+      "source": "Khmer24",
+      "model": "gemini-3.8-flash",
+      "status": "http_503"
+    },
+    {
+      "id": 9557,
+      "source": "Khmer24",
+      "latencyMs": 1891,
+      "inputTokens": 2669,
+      "outputTokens": 343,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 9933,
+      "source": "Khmer24",
+      "latencyMs": 5688,
+      "inputTokens": 2720,
+      "outputTokens": 449,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 15313,
+      "source": "Khmer24",
+      "latencyMs": 8142,
+      "inputTokens": 2745,
+      "outputTokens": 434,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 16496,
+      "source": "Khmer24",
+      "model": "gemini-3.5-flash-lite",
+      "status": "http_503"
+    },
+    {
+      "id": 8609,
+      "source": "Facebook",
+      "status": "typed_valid",
+      "inputTokens": 2549,
+      "outputTokens": 1303,
+      "model": "gemini-3.1-flash-lite",
+      "evidence": "process_log_and_ledger"
+    },
+    {
+      "id": 33,
+      "source": "Khmer24",
+      "status": "typed_valid",
+      "inputTokens": 2732,
+      "outputTokens": 948,
+      "model": "gemini-3.1-flash-lite",
+      "evidence": "process_log_and_ledger"
+    },
+    {
+      "id": 155,
+      "source": "Khmer24",
+      "status": "schema_invalid",
+      "inputTokens": 2806,
+      "outputTokens": 1271,
+      "model": "gemini-3.1-flash-lite",
+      "evidence": "process_log_and_ledger"
+    },
+    {
+      "id": 256,
+      "status": "interrupted_unresolved",
+      "model": "gemini-3.1-flash-lite",
+      "evidence": "process_log_and_ledger"
+    },
+    {
+      "id": 374,
+      "source": "Khmer24",
+      "model": "gemini-3.5-flash-lite",
+      "status": "http_503"
+    },
+    {
+      "id": 2947,
+      "source": "Khmer24",
+      "model": "gemini-4-hydrogen",
+      "status": "http_503"
+    },
+    {
+      "id": 155,
+      "source": "Khmer24",
+      "model": "gemini-3.5-flash-lite",
+      "status": "http_503"
+    },
+    {
+      "id": 256,
+      "source": "Khmer24",
+      "model": "gemini-3.1-flash-lite",
+      "status": "http_503"
+    },
+    {
+      "id": 9889,
+      "source": "Khmer24",
+      "model": "gemma-4-31b-it",
+      "status": "http_503"
+    },
+    {
+      "id": 9889,
+      "source": "Khmer24",
+      "latencyMs": 1846,
+      "inputTokens": 2727,
+      "outputTokens": 357,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 155,
+      "source": "Khmer24",
+      "latencyMs": 1519,
+      "inputTokens": 2806,
+      "outputTokens": 374,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 256,
+      "source": "Khmer24",
+      "latencyMs": 1611,
+      "inputTokens": 2956,
+      "outputTokens": 385,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 374,
+      "source": "Khmer24",
+      "latencyMs": 1568,
+      "inputTokens": 2750,
+      "outputTokens": 462,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 2947,
+      "source": "Khmer24",
+      "latencyMs": 1909,
+      "inputTokens": 2882,
+      "outputTokens": 393,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 6954,
+      "source": "Khmer24",
+      "latencyMs": 1626,
+      "inputTokens": 2701,
+      "outputTokens": 470,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 16496,
+      "source": "Khmer24",
+      "latencyMs": 1851,
+      "inputTokens": 2744,
+      "outputTokens": 448,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 9889,
+      "source": "Khmer24",
+      "model": "gemini-3.1-flash-lite",
+      "status": "http_503"
+    },
+    {
+      "id": 293,
+      "source": "Facebook",
+      "latencyMs": 1859,
+      "inputTokens": 2611,
+      "outputTokens": 442,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 339,
+      "source": "Facebook",
+      "latencyMs": 1559,
+      "inputTokens": 2701,
+      "outputTokens": 451,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 402,
+      "source": "Facebook",
+      "latencyMs": 1410,
+      "inputTokens": 2802,
+      "outputTokens": 408,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 4052,
+      "source": "Facebook",
+      "latencyMs": 1629,
+      "inputTokens": 2640,
+      "outputTokens": 436,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    },
+    {
+      "id": 70,
+      "source": "Khmer24",
+      "latencyMs": 1705,
+      "inputTokens": 2770,
+      "outputTokens": 399,
+      "model": "gemini-3.5-flash-lite",
+      "status": "typed_valid"
+    }
+  ],
+  "limitations": [
+    "Batch e was terminated after 225 seconds without progress on its fourth request; two valid and one schema-invalid logged responses recovered. Gold/latency for these responses unavailable, fourth reservation unresolved. Valid latency and gold aggregates exclude the partial batch.",
+    "Gold counts are per typed-valid response and unequal input subsets prevent a comparative ranking.",
+    "Earlier 14-attempt pilot excluded.",
+    "Paired comparisons include only IDs with captured typed-valid responses from both models. Each scored fact agreed with gold in the captured valid responses. This is a small success-conditioned subset, not a ranking of overall quality or availability.",
+    "Cumulative totals combine the immutable initial report, continuation batches a–o and partial batch e. This report covers Google only; Groq evidence is recorded separately.",
+    "Batches h–l stopped on first 503; m completed seven missing valid IDs, n stopped on 503, o added five valid responses. The production 120-second timeout hotfix was subsequently deployed. Ledger value is the Google-only checkpoint including one prior production recovery, before Groq calls."
+  ],
+  "partial_batch_e": {
+    "model": "gemini-3.1-flash-lite",
+    "unattempted": [
+      374,
+      2947
+    ],
+    "reservationAgeMs": 225480,
+    "logAgeMs": 225480.84619140625,
+    "ledgerModelCount": 11,
+    "source": "sanitized process log and shared ledger",
+    "goldScoresAvailable": false
+  },
+  "ledger_reservations_including_one_production_recovery": 74,
+  "missing_valid_ids": [],
+  "matched_valid_input_comparisons": [
+    {
+      "models": [
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite"
+      ],
+      "shared_scored_ids": [
+        9,
+        293,
+        339,
+        402,
+        4052
+      ],
+      "shared_gold_facts": 8,
+      "gold_correct_each": 8,
+      "median_latency_ms_by_model": {
+        "gemini-3.1-flash-lite": 7644,
+        "gemini-3.5-flash-lite": 1629
+      }
+    },
+    {
+      "models": [
+        "gemini-3.1-flash-lite",
+        "gemini-3.6-flash"
+      ],
+      "shared_scored_ids": [
+        9
+      ],
+      "shared_gold_facts": 1,
+      "gold_correct_each": 1,
+      "median_latency_ms_by_model": {
+        "gemini-3.1-flash-lite": 25870,
+        "gemini-3.6-flash": 15011
+      }
+    },
+    {
+      "models": [
+        "gemini-3.1-flash-lite",
+        "gemini-4-hydrogen"
+      ],
+      "shared_scored_ids": [
+        9
+      ],
+      "shared_gold_facts": 1,
+      "gold_correct_each": 1,
+      "median_latency_ms_by_model": {
+        "gemini-3.1-flash-lite": 25870,
+        "gemini-4-hydrogen": 4428
+      }
+    },
+    {
+      "models": [
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash"
+      ],
+      "shared_scored_ids": [
+        9,
+        20,
+        70,
+        2067
+      ],
+      "shared_gold_facts": 6,
+      "gold_correct_each": 6,
+      "median_latency_ms_by_model": {
+        "gemini-3.5-flash-lite": 1678.5,
+        "gemini-3.6-flash": 69782.5
+      }
+    },
+    {
+      "models": [
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen"
+      ],
+      "shared_scored_ids": [
+        9,
+        20,
+        70,
+        2067
+      ],
+      "shared_gold_facts": 6,
+      "gold_correct_each": 6,
+      "median_latency_ms_by_model": {
+        "gemini-3.5-flash-lite": 1678.5,
+        "gemini-4-hydrogen": 6367.5
+      }
+    },
+    {
+      "models": [
+        "gemini-3.6-flash",
+        "gemini-4-hydrogen"
+      ],
+      "shared_scored_ids": [
+        9,
+        20,
+        70,
+        2067
+      ],
+      "shared_gold_facts": 6,
+      "gold_correct_each": 6,
+      "median_latency_ms_by_model": {
+        "gemini-3.6-flash": 69782.5,
+        "gemini-4-hydrogen": 6367.5
+      }
+    }
+  ]
+}

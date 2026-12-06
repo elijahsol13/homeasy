@@ -16,6 +16,26 @@ describe('automated canonical moderation', () => {
     expect(evaluateModerationCandidate(base)).toEqual({ approved: true, reasons: [] });
   });
 
+  it.each([undefined, 'Different original body'])('holds a historical live Khmer24 envelope with missing or conflicting original body (%s)', rawText => {
+    const row = { ...base, raw_payload_json: JSON.stringify({ sourceType: 'KHMER24', sourceId: 'siem-reap',
+      listing: { price: 350, city: 'siem_reap', type: 'rent', raw_text: rawText } }) };
+    expect(evaluateModerationCandidate(row)).toMatchObject({ approved: false,
+      reasons: expect.arrayContaining(['SOURCE_TEXT_PROVENANCE_UNCERTAIN']) });
+  });
+
+  it('accepts a live Khmer24 envelope when its retained original supports the rental', () => {
+    const row = { ...base, raw_payload_json: JSON.stringify({ sourceType: 'KHMER24', sourceId: 'siem-reap',
+      listing: { price: 350, city: 'siem_reap', type: 'rent', raw_text: base.raw_text } }) };
+    expect(evaluateModerationCandidate(row)).toEqual({ approved: true, reasons: [] });
+  });
+
+  it('preserves an explicitly empty original body even when display text asserts a rental', () => {
+    const row = { ...base, raw_text: '', raw_payload_json: JSON.stringify({ sourceType: 'KHMER24', sourceId: 'siem-reap',
+      listing: { price: 350, city: 'siem_reap', type: 'rent', raw_text: '', title: base.title, description: base.raw_text } }) };
+    expect(evaluateModerationCandidate(row)).toMatchObject({ approved: false,
+      reasons: expect.arrayContaining(['NO_ORIGINAL_SOURCE_TEXT']) });
+  });
+
   it('keeps explicit unsupported AI decisions out of automatic approval', () => {
     const payloads = [
       { listing: { price: 350, city: 'siem_reap', type: 'rent', is_real_estate: false } },

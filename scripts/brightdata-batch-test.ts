@@ -34,6 +34,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { BrightDataJobStore } from '../src/services/brightdata-job-control';
+import { BrightDataReservationExceededError } from '../src/services/brightdata-quota';
 import { observeGroup, planGroups } from '../src/modules/parser/facebook-group-monitor';
 import { loadMonitorState, saveMonitorState, importSavedObservations, monitorRegistry, MONITOR_DIR } from './brightdata-group-monitor';
 
@@ -63,6 +64,7 @@ interface SavedSnapshot {
   records?: unknown[];
   state?: string;
   error?: string;
+  requestId?: string;
 }
 
 export interface PendingSnapshot {
@@ -73,7 +75,7 @@ export interface PendingSnapshot {
 }
 
 /** Find accepted but undownloaded jobs. Old historical runs are preserved. */
-export async function findPendingSnapshots(dir = OUTPUT_DIR, nowMs = Date.now()): Promise<PendingSnapshot[]> {
+export async function findPendingSnapshots(dir = OUTPUT_DIR, nowMs = Date.now(), ledger?: BrightDataJobStore): Promise<PendingSnapshot[]> {
   let filenames: string[];
   try {
     filenames = await fs.readdir(dir);
@@ -88,7 +90,8 @@ export async function findPendingSnapshots(dir = OUTPUT_DIR, nowMs = Date.now())
     if (!Number.isFinite(submittedAt) || submittedAt > nowMs || nowMs - submittedAt > PENDING_SNAPSHOT_WINDOW_MS) continue;
     const file = path.join(dir, name);
     const saved = JSON.parse(await fs.readFile(file, 'utf8')) as SavedSnapshot;
-    if (saved.state === 'request_prepared' || saved.state === 'transport_error' ||
+    if (saved.requestId && ledger?.quota.hasRequest(saved.requestId)) continue;
+    if (saved.state === 'request_prepared'  || saved.state === 'transport_error' ||
         (saved.status == null && saved.request)) {
       throw new Error(`Ambiguous potentially billable Bright Data request in ${file}; manual review before another POST`);
     }
@@ -97,10 +100,11 @@ export async function findPendingSnapshots(dir = OUTPUT_DIR, nowMs = Date.now())
     const snapshotId = saved.snapshotId ?? providerResponse?.snapshot_id;
     const groupUrl = saved.request?.input?.[0]?.url;
     const requestedLimit = saved.request?.limit_per_input;
-    if (!snapshotId || !groupUrl || !requestedLimit) {
+    if (!snapshotId || !groupUrl || !Number.isSafeInteger(requestedLimit) || requestedLimit! < 1 ||
+        saved.request?.input?.length !== 1 || (saved.request.input[0].num_of_posts !== undefined && saved.request.input[0].num_of_posts !== requestedLimit)) {
       throw new Error(`Unrecoverable accepted Bright Data request in ${file}; manual inspection needed`);
     }
-    pending.push({ file, snapshotId, groupUrl, requestedLimit });
+    pending.push({ file, snapshotId, groupUrl, requestedLimit: requestedLimit! });
   }
   return pending;
 }
@@ -514,7 +518,7 @@ export function getBudgetConfig(env: NodeJS.ProcessEnv): { maxRecords: number; p
 }
 
 interface GroupRequestBody {
-  input: Array<{ url: string; start_date: string; end_date: string; user_to_not_include: string }>;
+  input: Array<{ url: string; start_date: string; end_date: string; num_of_posts?: number; user_to_not_include?: string | string[] }>;
   limit_per_input: number;
 }
 
@@ -529,7 +533,7 @@ export function buildGroupRequest(group: GroupConfig, startDate: string, endDate
     throw new Error('Invalid Bright Data provider record limit');
   }
   return {
-    input: [{ url: group.url, start_date: startDate, end_date: endDate, user_to_not_include: '' }],
+    input: [{ url: group.url, start_date: startDate, end_date: endDate, num_of_posts: recordLimit, user_to_not_include: [] }],
     limit_per_input: recordLimit,
   };
 }
@@ -581,6 +585,10 @@ function partitionRecords(records: unknown[]): { actualRecords: unknown[]; error
   return { actualRecords, errorRecords };
 }
 
+function responseReservationState(records: unknown[]): 'completed' | 'failed' {
+  return records.some(record => getRecordError(record) !== undefined) ? 'failed' : 'completed';
+}
+
 /** Read previously billed data without making an HTTP request. Reject ambiguous saves. */
 export async function inspectSavedBrightDataResponse(
   file: string, group: GroupConfig, startDate: string, endDate: string,
@@ -590,7 +598,9 @@ export async function inspectSavedBrightDataResponse(
   const requestLimit = saved.request?.limit_per_input;
   if (input?.length !== 1 || input[0].url !== group.url ||
       input[0].start_date !== startDate || input[0].end_date !== endDate ||
-      input[0].user_to_not_include !== '' ||
+      (input[0].num_of_posts !== undefined && input[0].num_of_posts !== requestLimit) ||
+      (input[0].user_to_not_include !== '' && input[0].user_to_not_include !== undefined &&
+        !(Array.isArray(input[0].user_to_not_include) && input[0].user_to_not_include.length === 0)) ||
       !Number.isSafeInteger(requestLimit) || requestLimit! < 1 || requestLimit! > MAX_RUN_RECORDS) {
     throw new Error(`Saved paid request does not match group/dates/limit: ${file}`);
   }
@@ -617,6 +627,7 @@ async function pollSnapshot(snapshotId: string): Promise<{ status: 'ready' | 'fa
   while (Date.now() < deadline) {
     const res = await fetch(`${API_BASE}/progress/${snapshotId}`, {
       headers: { Authorization: `Bearer ${process.env.BRIGHTDATA_API_KEY}` },
+      signal: AbortSignal.timeout(30000), redirect: 'error',
     });
     if (!res.ok) {
       return { status: 'failed', errorMessage: `Progress HTTP ${res.status}` };
@@ -632,6 +643,7 @@ async function pollSnapshot(snapshotId: string): Promise<{ status: 'ready' | 'fa
 async function downloadSnapshot(snapshotId: string): Promise<unknown> {
   const res = await fetch(`${API_BASE}/snapshot/${snapshotId}?format=json`, {
     headers: { Authorization: `Bearer ${process.env.BRIGHTDATA_API_KEY}` },
+      signal: AbortSignal.timeout(30000), redirect: 'error',
   });
   if (!res.ok) {
     throw new Error(`Snapshot download HTTP ${res.status}`);
@@ -643,6 +655,7 @@ async function downloadSnapshot(snapshotId: string): Promise<unknown> {
 export async function recoverAcceptedSnapshot(pending: PendingSnapshot, monitorState?: import('../src/modules/parser/facebook-group-monitor').GroupMonitorState): Promise<{
   state: 'waiting' | 'failed' | 'recovered'; records: number; message?: string;
 }> {
+  if (!/^[a-zA-Z0-9_-]+$/.test(pending.snapshotId)) throw new Error('Invalid snapshot ID');
   const saved = JSON.parse(await fs.readFile(pending.file, 'utf8')) as SavedSnapshot;
   const providerResponse = saved.response as { snapshot_id?: string } | null;
   if (saved.status !== 202 || (saved.snapshotId ?? providerResponse?.snapshot_id) !== pending.snapshotId || Array.isArray(saved.records)) {
@@ -652,6 +665,7 @@ export async function recoverAcceptedSnapshot(pending: PendingSnapshot, monitorS
   try {
     progress = await fetch(`${API_BASE}/progress/${pending.snapshotId}`, {
       headers: { Authorization: `Bearer ${process.env.BRIGHTDATA_API_KEY}` },
+      signal: AbortSignal.timeout(30000), redirect: 'error',
     });
   } catch (err) {
     return { state: 'waiting', records: 0, message: `Progress unavailable: ${err instanceof Error ? err.message : String(err)}` };
@@ -663,7 +677,7 @@ export async function recoverAcceptedSnapshot(pending: PendingSnapshot, monitorS
   if (body.status === 'failed') {
     saved.state = 'snapshot_failed';
     saved.error = body.error_message ?? 'Bright Data reported failed';
-    await fs.writeFile(pending.file, JSON.stringify(saved, null, 2));
+    await writeRaw(pending.file, saved);
     return { state: 'failed', records: 0, message: saved.error };
   }
   if (body.status !== 'ready') {
@@ -682,13 +696,13 @@ export async function recoverAcceptedSnapshot(pending: PendingSnapshot, monitorS
   saved.snapshotId = pending.snapshotId;
   saved.records = downloaded;
   saved.state = 'snapshot_recovered';
-  await fs.writeFile(pending.file, JSON.stringify(saved, null, 2));
-  const { actualRecords, errorRecords } = partitionRecords(downloaded);
+  await writeRaw(pending.file, saved);
+  const { errorRecords } = partitionRecords(downloaded);
   if (downloaded.length > pending.requestedLimit) {
     throw new Error(`Provider exceeded ${pending.requestedLimit}-record cap with ${downloaded.length} records; raw data preserved, monitor unchanged`);
   }
-  if (errorRecords.length && actualRecords.length === 0) {
-    return { state: 'recovered', records: 0, message: `Provider errors only: ${errorRecords.join('; ').slice(0, 200)}` };
+  if (errorRecords.length) {
+    return { state: 'failed', records: downloaded.length, message: `Provider error rows: ${errorRecords.join('; ').slice(0, 200)}` };
   }
   if (monitorState) {
     const group = monitorRegistry().find((item) => item.url === pending.groupUrl && item.route === 'BRIGHTDATA');
@@ -705,8 +719,90 @@ export async function recoverAcceptedSnapshot(pending: PendingSnapshot, monitorS
   return { state: 'recovered', records: downloaded.length };
 }
 
+/** Reconcile durable requests using saved responses or GET of an accepted snapshot.
+ * Unidentified POSTs remain blocked for explicit provider review. */
+export async function recoverControlledSnapshots(control: BrightDataJobStore, directory = OUTPUT_DIR): Promise<void> {
+  for (const row of control.quota.openRequests()) {
+    const job = control.get(row.job_id);
+    if (!job || job.status === 'collecting' || job.runId !== row.run_id) continue;
+    const group = GROUPS.find(item => item.url === row.group_url);
+    if (!group || !/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:_[0-9a-f]{6})?$/.test(row.run_id)) continue;
+    const file = path.join(directory, `${row.run_id}_${groupFileKey(group)}_raw.json`);
+    let saved: SavedSnapshot;
+    try {
+      saved = JSON.parse(await fs.readFile(file, 'utf8')) as SavedSnapshot;
+    } catch (error) {
+      console.warn('Bright Data recovery requires raw evidence:', row.request_id);
+      continue;
+    }
+    if (saved.requestId !== row.request_id || saved.request?.input?.length !== 1 || saved.request.input[0]?.url !== row.group_url ||
+        saved.request?.input?.[0]?.start_date !== job.startDate || saved.request?.input?.[0]?.end_date !== job.endDate ||
+        saved.request?.limit_per_input !== row.cap ||
+        (saved.request.input[0].num_of_posts !== undefined && saved.request.input[0].num_of_posts !== row.cap)) {
+      console.warn('Bright Data recovery identity mismatch:', row.request_id);
+      continue;
+    }
+    const responseSnapshot = saved.status === 202 ? (saved.response as { snapshot_id?: string } | null)?.snapshot_id : undefined;
+    const snapshotId = row.snapshot_id ?? (saved.status === 202 ? saved.snapshotId ?? responseSnapshot : undefined);
+    if (snapshotId && (!/^[a-zA-Z0-9_-]+$/.test(snapshotId) ||
+        (saved.snapshotId && saved.snapshotId !== snapshotId) || (responseSnapshot && responseSnapshot !== snapshotId))) {
+      console.warn('Bright Data recovery snapshot identity mismatch:', row.request_id);
+      continue;
+    }
+    try {
+      if (saved.state === 'snapshot_failed' && snapshotId) {
+        control.quota.finish(row.request_id, 'failed', null, snapshotId);
+        continue;
+      }
+      const records = Array.isArray(saved.records) && snapshotId ? saved.records :
+        saved.status === 200 && Array.isArray(saved.response) ? saved.response : null;
+      if (records) {
+        control.quota.finish(row.request_id, responseReservationState(records), records.length, snapshotId ?? null);
+        continue;
+      }
+      if (!snapshotId || !process.env.BRIGHTDATA_API_KEY) continue;
+      // A crash can occur after persisting acceptance to SQLite but before updating raw JSON.
+      control.quota.finish(row.request_id, 'accepted', null, snapshotId);
+      saved.status = 202;
+      saved.snapshotId = snapshotId;
+      saved.state = 'snapshot_accepted';
+      await writeRaw(file, saved);
+      const result = await recoverAcceptedSnapshot({ file, snapshotId, groupUrl: row.group_url, requestedLimit: row.cap });
+      if (result.state === 'failed') control.quota.finish(row.request_id, 'failed', result.records || null, snapshotId);
+      if (result.state === 'recovered') {
+        const recovered = JSON.parse(await fs.readFile(file, 'utf8')) as SavedSnapshot;
+        if (!Array.isArray(recovered.records)) throw new Error('Recovered records missing');
+        control.quota.finish(row.request_id, responseReservationState(recovered.records), recovered.records.length, snapshotId);
+      }
+    } catch (error) {
+      // Over-limit raw downloads must still reach the durable interlock.
+      const recovered = JSON.parse(await fs.readFile(file, 'utf8')) as SavedSnapshot;
+      if (Array.isArray(recovered.records) && recovered.records.length > row.cap &&
+          control.quota.request(row.request_id)?.state !== 'over_limit') {
+        try { control.quota.finish(row.request_id, 'completed', recovered.records.length, snapshotId ?? null); }
+        catch { /* finish has persisted over_limit */ }
+      }
+      console.warn('Bright Data snapshot recovery pending review:', row.request_id, error instanceof Error ? error.message : String(error));
+    }
+  }
+}
+
 async function resumePending(): Promise<void> {
-  const pending = await findPendingSnapshots();
+  let pending: PendingSnapshot[];
+  const dbPath = process.env.BRIGHTDATA_CONTROL_DB;
+  if (dbPath) {
+    const control = new BrightDataJobStore(dbPath);
+    try {
+      await recoverControlledSnapshots(control);
+      pending = await findPendingSnapshots(OUTPUT_DIR, Date.now(), control);
+    } finally { control.close(); }
+  } else {
+    pending = await findPendingSnapshots();
+    for (const entry of pending) {
+      const saved = JSON.parse(await fs.readFile(entry.file, 'utf8')) as SavedSnapshot;
+      if (saved.requestId) throw new Error('Tracked snapshot recovery requires shared control DB');
+    }
+  }
   if (!pending.length) {
     console.log('No recent accepted Bright Data snapshots awaiting recovery.');
     return;
@@ -720,88 +816,96 @@ async function resumePending(): Promise<void> {
   }
 }
 
+function openControlledStore(): BrightDataJobStore {
+  const filename = process.env.BRIGHTDATA_CONTROL_DB;
+  if (!filename || !process.env.BRIGHTDATA_CONTROL_JOB_ID) {
+    throw new Error('Bright Data submission requires a controlled claimed job and shared control DB');
+  }
+  return new BrightDataJobStore(filename);
+}
+
+async function writeRaw(file: string, value: SavedSnapshot): Promise<void> {
+  const temporary = file + '.' + crypto.randomUUID() + '.tmp';
+  try {
+    await fs.writeFile(temporary, JSON.stringify(value, null, 2), { flag: 'wx', mode: 0o600 });
+    await fs.rename(temporary, file);
+  } finally {
+    await fs.rm(temporary, { force: true });
+  }
+}
+
 async function callBrightData(group: GroupConfig, startDate: string, endDate: string, recordLimit: number, allowUnknownProbe = false): Promise<{ records: unknown[]; httpStatus: number; snapshotId?: string; error?: string }> {
   const body = buildGroupRequest(group, startDate, endDate, recordLimit, allowUnknownProbe);
-  // The documented query cap supplements the recommended body cap. Whether
-  // this specific Facebook dataset honours it still needs a small live pilot.
   const url = `${API_BASE}/scrape?dataset_id=${DATASET_ID}&include_errors=true&format=json&limit_per_input=${recordLimit}`;
-
   const rawFile = path.join(OUTPUT_DIR, `${RUN_ID}_${groupFileKey(group)}_raw.json`);
-  // Reserve the filename atomically. An interrupted paid POST must never be
-  // silently reissued by overwriting its request evidence.
-  await fs.writeFile(rawFile, JSON.stringify({ request: body, status: null, response: null, state: 'request_prepared' }, null, 2), { flag: 'wx' });
-
-  let res: Response;
-  try {
-    res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${process.env.BRIGHTDATA_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    });
-  } catch (err) {
-    const cause = err instanceof Error && 'cause' in err ? (err as Error & { cause?: unknown }).cause : undefined;
-    await fs.writeFile(rawFile, JSON.stringify({
-      request: body,
-      status: null,
-      response: null,
-      state: 'transport_error',
-      error: err instanceof Error ? err.message : String(err),
-      cause: cause instanceof Error ? { name: cause.name, message: cause.message, code: 'code' in cause ? String((cause as Error & { code?: unknown }).code ?? '') : undefined } : undefined,
-    }, null, 2));
-    throw err;
-  }
-
-  const rawText = await res.text();
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    parsed = { parseError: true, rawText: rawText.slice(0, 500) };
-  }
-
-  // Save the provider response before any classification. Async responses are
-  // replaced below with the actual downloaded snapshot, while retaining the
-  // original 202 metadata.
-  await fs.writeFile(rawFile, JSON.stringify({ request: body, status: res.status, response: parsed }, null, 2));
-
-  if (res.status === 401 || res.status === 403) {
-    return { records: [], httpStatus: res.status, error: 'Authentication failed — check BRIGHTDATA_API_KEY' };
-  }
-
-  if (res.status === 202) {
-    const snapshotBody = parsed as { snapshot_id?: string };
-    if (!snapshotBody.snapshot_id) {
-      return { records: [], httpStatus: res.status, error: '202 without snapshot_id' };
+  const control = openControlledStore();
+  const jobId = process.env.BRIGHTDATA_CONTROL_JOB_ID!;
+  const requestId = crypto.createHash('sha256').update(JSON.stringify([jobId, RUN_ID, group.url])).digest('hex');
+  const saved: SavedSnapshot = { request: body, status: null, response: null, state: 'request_prepared', requestId };
+  function finishResponse(records: unknown[], httpStatus: number, snapshotId?: string) {
+    try {
+      control.quota.finish(requestId, responseReservationState(records), records.length, snapshotId ?? null);
+      return { records, httpStatus, snapshotId };
+    } catch (error) {
+      if (!(error instanceof BrightDataReservationExceededError)) throw error;
+      return { records, httpStatus, snapshotId, error: error.message };
     }
-    const poll = await pollSnapshot(snapshotBody.snapshot_id);
-    if (poll.status !== 'ready') {
-      return {
-        records: [],
-        httpStatus: res.status,
-        snapshotId: snapshotBody.snapshot_id,
-        error: poll.status === 'timeout' ? 'Snapshot polling timed out' : poll.errorMessage,
-      };
+  }
+  try {
+    if (groupRoute(group) !== 'BRIGHTDATA') throw new Error('Group is outside the public Bright Data registry');
+    await fs.writeFile(rawFile, JSON.stringify(saved, null, 2), { flag: 'wx', mode: 0o600 });
+    try {
+      control.reserveProviderRequest(jobId, RUN_ID, group.url, recordLimit, startDate, endDate, requestId);
+    } catch (error) {
+      // No fetch was attempted. Retain evidence if a reservation nevertheless exists.
+      if (!control.quota.hasRequest(requestId)) await fs.unlink(rawFile);
+      throw error;
     }
-    const data = await downloadSnapshot(snapshotBody.snapshot_id);
-    await fs.writeFile(rawFile, JSON.stringify({ request: body, status: res.status, snapshotId: snapshotBody.snapshot_id, response: parsed, records: data }, null, 2));
-    return { records: Array.isArray(data) ? data : [], httpStatus: res.status, snapshotId: snapshotBody.snapshot_id };
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${process.env.BRIGHTDATA_API_KEY}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body), signal: AbortSignal.timeout(90000), redirect: 'error',
+      });
+      saved.status = res.status;
+      saved.response = await res.json();
+    } catch (error) {
+      control.quota.finish(requestId, 'ambiguous', null, null);
+      saved.state = 'transport_error';
+      saved.error = error instanceof Error ? error.message : String(error);
+      await writeRaw(rawFile, saved);
+      throw error;
+    }
+    if (res.status === 202) {
+      const snapshotId = (saved.response as { snapshot_id?: unknown } | null)?.snapshot_id;
+      if (typeof snapshotId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(snapshotId)) {
+        control.quota.finish(requestId, 'ambiguous', null, null);
+        await writeRaw(rawFile, saved);
+        throw new Error('202 without valid snapshot_id');
+      }
+      saved.snapshotId = snapshotId;
+      control.quota.finish(requestId, 'accepted', null, snapshotId);
+      await writeRaw(rawFile, saved);
+      const poll = await pollSnapshot(snapshotId);
+      if (poll.status !== 'ready') {
+        return { records: [], httpStatus: res.status, snapshotId, error: poll.errorMessage ?? 'Snapshot polling timed out' };
+      }
+      const data = await downloadSnapshot(snapshotId);
+      if (!Array.isArray(data)) throw new Error('Unexpected snapshot response shape');
+      saved.records = data;
+      await writeRaw(rawFile, saved);
+      return finishResponse(data, res.status, snapshotId);
+    }
+    await writeRaw(rawFile, saved);
+    if (res.status !== 200 || !Array.isArray(saved.response)) {
+      control.quota.finish(requestId, 'ambiguous', null, null);
+      return { records: [], httpStatus: res.status, error: 'Provider response requires billing review' };
+    }
+    return finishResponse(saved.response, res.status);
+  } finally {
+    control.close();
   }
-
-  if (!res.ok) {
-    const errorMessage = typeof parsed === 'object' && parsed !== null && 'message' in parsed
-      ? String(parsed.message)
-      : rawText.slice(0, 200);
-    return { records: [], httpStatus: res.status, error: errorMessage };
-  }
-
-  if (Array.isArray(parsed)) {
-    return { records: parsed, httpStatus: res.status };
-  }
-
-  return { records: [], httpStatus: res.status, error: 'Unexpected response shape (expected array)', snapshotId: (parsed as { snapshot_id?: string }).snapshot_id };
 }
 
 export function makeReplayPost(record: unknown, group: GroupConfig): Record<string, unknown> | null {
@@ -848,7 +952,7 @@ function determineStatus(records: unknown[], httpStatus: number, error?: string)
   if (lowerError.includes('private')) return 'unsupported_or_private';
   if (lowerError.includes('unsupported')) return 'unsupported_or_private';
   if (error?.includes('timed out')) return 'snapshot_timeout';
-  if (httpStatus >= 400 || (error && records.length === 0)) return 'api_error';
+  if (httpStatus >= 400 || error) return 'api_error';
   if (!Array.isArray(records)) return 'unknown';
   if (records.length === 0) return 'no_records';
   return 'success';
@@ -893,6 +997,12 @@ async function testGroup(group: GroupConfig, startDate: string, endDate: string,
 }
 
 async function main() {
+  if (process.argv.includes('--recover-controlled')) {
+    if (process.argv.includes('--submit') || !process.env.BRIGHTDATA_CONTROL_DB) throw new Error('Controlled recovery requires shared DB and no submit');
+    const control = new BrightDataJobStore(process.env.BRIGHTDATA_CONTROL_DB);
+    try { await recoverControlledSnapshots(control); } finally { control.close(); }
+    return;
+  }
   if (process.argv.includes('--resume-pending')) {
     if (process.argv.includes('--submit')) throw new Error('--resume-pending is read-only and cannot be combined with --submit');
     await resumePending();
@@ -917,6 +1027,21 @@ async function main() {
   const full = process.argv.includes('--full');
   const submit = process.argv.includes('--submit');
   const resumeExisting = process.argv.includes('--resume-existing');
+  if (submit) {
+    const control = openControlledStore();
+    try {
+      const job = control.get(process.env.BRIGHTDATA_CONTROL_JOB_ID!);
+      if (!job || job.status !== 'collecting' || job.cancelRequested || job.runId !== RUN_ID) {
+        throw new Error('Bright Data submission requires matching claimed job');
+      }
+      control.quota.assertAvailable(job.bucket, job.budget);
+      if (!full || pilot || adaptive || bounded || singleGroupMode || resumeExisting) {
+        throw new Error('Only a controlled full collection is authorized under Gate C');
+      }
+      if (process.env.BRIGHTDATA_STRICT_BUDGET !== 'true') throw new Error('Controlled collection requires strict budget');
+    } finally { control.close(); }
+  }
+
   if (resumeExisting && (!full || !submit || pilot || adaptive || bounded || singleGroupMode || !process.env.BRIGHTDATA_CONTROL_JOB_ID)) {
     throw new Error('--resume-existing requires a controlled --full --submit job');
   }
@@ -969,7 +1094,8 @@ async function main() {
       start_date: singleGroupPlan.startDate,
       end_date: singleGroupPlan.endDate,
       request_count: 1,
-      provider_record_cap: budget.perGroupLimit,
+      requested_record_limit: budget.perGroupLimit,
+      provider_limit_enforcement_verified: false,
       shadow_ingestion: singleGroupPlan.shadowIngestion,
       legacy_write_guard: singleGroupPlan.legacyWriteGuard,
       paid_freshness: singleGroupPlan.paidFreshness,
@@ -1028,9 +1154,23 @@ async function main() {
     throw new Error('Paid multi-group run requires explicit --pilot --submit, --full --submit, --bounded-discovery --submit or --adaptive --submit');
   }
 
+  const control = openControlledStore();
+  try {
+    const job = control.get(process.env.BRIGHTDATA_CONTROL_JOB_ID!)!;
+    const ids = groups.map(group => group.url.split('/').pop());
+    if (job.budget !== budget.maxRecords || job.perGroupLimit !== budget.perGroupLimit ||
+        job.startDate !== startDate || job.endDate !== endDate || job.groupCount !== groups.length ||
+        (job.groupIds.length && JSON.stringify(job.groupIds) !== JSON.stringify(ids))) {
+      throw new Error('Collection plan differs from claimed job');
+    }
+  } finally { control.close(); }
+
   // A previous accepted snapshot can still be billable. No new POST until
   // the saved response is resolved by an operator (or --resume-pending).
-  const earlierPending = await findPendingSnapshots();
+  const ledger = openControlledStore();
+  let earlierPending: PendingSnapshot[];
+  try { earlierPending = await findPendingSnapshots(OUTPUT_DIR, Date.now(), ledger); }
+  finally { ledger.close(); }
   if (earlierPending.length) throw new Error(`${earlierPending.length} unresolved Bright Data snapshot(s); run --resume-pending before another paid POST`);
 
   const apiKey = process.env.BRIGHTDATA_API_KEY;
@@ -1086,7 +1226,7 @@ async function main() {
   await fs.writeFile(path.join(OUTPUT_DIR, `${RUN_ID}_${resumeExisting ? 'resume_plan' : 'plan'}.json`), JSON.stringify(plan, null, 2));
 
   // Only one paid adaptive writer may run at a time. Fail closed on contention.
-  await fs.mkdir(MONITOR_DIR, { recursive: true });
+  if (adaptive) await fs.mkdir(MONITOR_DIR, { recursive: true });
   const adaptiveLockFile = path.join(MONITOR_DIR, 'adaptive.lock');
   const adaptiveLock = adaptive ? await fs.open(adaptiveLockFile, 'wx') : undefined;
   try {
@@ -1197,7 +1337,7 @@ async function main() {
     console.log(`   ${icon} ${result.status} — ${result.recordsReturned} records (HTTP ${result.httpStatus})`);
     if (result.error) console.log(`      ⚠️  ${result.error}`);
     if (result.status !== 'success' && result.status !== 'no_records' &&
-        (process.env.BRIGHTDATA_STRICT_BUDGET === 'true' || !bounded || result.status === 'snapshot_timeout' || result.status === 'account_inactive' || result.httpStatus === 401 || result.httpStatus === 403 || result.httpStatus === 0)) {
+        (process.env.BRIGHTDATA_STRICT_BUDGET === 'true' || !bounded || result.recordsReceived > 0 || result.status === 'snapshot_timeout' || result.status === 'account_inactive' || result.httpStatus === 401 || result.httpStatus === 403 || result.httpStatus === 0)) {
       stopReason = `Group ${group.url} ended with ${result.status}; stopping before submitting another paid request`;
       break;
     }

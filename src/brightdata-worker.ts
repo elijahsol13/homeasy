@@ -3,7 +3,9 @@ import 'dotenv/config';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { BrightDataJobStore, type BrightDataJob } from './services/brightdata-job-control';
+import { resolveBrightDataAcquisition, type BrightDataRawEnvelope } from './services/brightdata-acquisition';
 
 const outputDir = path.resolve(process.env.BRIGHTDATA_OUTPUT_DIR ?? './data/brightdata/raw');
 
@@ -18,7 +20,7 @@ function runScript(script: 'brightdata-batch-test' | 'brightdata-classify', args
 }
 
 async function sendNotification(job: BrightDataJob, message: string): Promise<void> {
-  if (!process.env.BOT_TOKEN) return;
+  if (!process.env.BOT_TOKEN || job.chatId === 0) return;
   try {
     const response = await fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendMessage`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -34,13 +36,14 @@ interface CollectionSummary {
   groupsAttempted: number;
   recordsReceived: number;
   stopReason: string | null;
-  results: Array<{ status: string; recordsReceived: number }>;
+  results: Array<{ name: string; url: string; status: string; recordsReceived: number; recordsReturned: number; httpStatus: number }>;
 }
 
 export function buildCollectionArgs(job: BrightDataJob): string[] {
+  if (job.classificationAttempts > 0 || job.status === 'classifying') throw new Error('Classification job cannot submit collection requests');
   return [
     '--full',
-    ...(job.scope === 'top3' ? [`--group-ids=${job.groupIds.join(',')}`] : []),
+    ...(job.groupIds.length ? [`--group-ids=${job.groupIds.join(',')}`] : []),
     '--submit',
     ...(job.resumeExisting ? ['--resume-existing'] : []),
   ];
@@ -53,73 +56,250 @@ function validateCollection(job: BrightDataJob, summary: CollectionSummary): voi
   if (summary.stopReason || summary.results.some((row) => !['success', 'no_records'].includes(row.status))) {
     throw new Error(`Provider collection incomplete: ${summary.stopReason ?? 'one or more groups failed'}`);
   }
-  if (summary.recordsReceived > job.budget) {
+  if (!Number.isInteger(summary.recordsReceived) || summary.recordsReceived < 0 || summary.recordsReceived > job.budget) {
     throw new Error('Provider exceeded requested record budget; inspect raw before continuing');
   }
 }
 
-async function execute(job: BrightDataJob, store: BrightDataJobStore): Promise<void> {
-  if (!process.env.BRIGHTDATA_API_KEY) throw new Error('BRIGHTDATA_API_KEY missing on worker');
-  if (!process.env.DATABASE_PATH) throw new Error('DATABASE_PATH missing on worker');
-  await fs.mkdir(outputDir, { recursive: true });
-  const vars = {
-    BRIGHTDATA_START_DATE: job.startDate, BRIGHTDATA_END_DATE: job.endDate,
-    BRIGHTDATA_RECORD_BUDGET: String(job.budget), BRIGHTDATA_PER_GROUP_LIMIT: String(job.perGroupLimit),
-    BRIGHTDATA_RUN_ID: job.runId, BRIGHTDATA_OUTPUT_DIR: outputDir,
-    BRIGHTDATA_STRICT_BUDGET: 'true', BRIGHTDATA_CONTROL_JOB_ID: job.id,
-    BRIGHTDATA_CONTROL_DB: process.env.BRIGHTDATA_CONTROL_DB ?? path.resolve('data/brightdata/control.sqlite'),
-  };
-  // No dynamic shell commands can originate from Telegram. The scope and group
-  // IDs are validated against the fixed Bright Data registry by the CLI.
-  await runScript('brightdata-batch-test', buildCollectionArgs(job), vars);
-  const raw = await fs.readFile(path.join(outputDir, `${job.runId}_summary.json`), 'utf8');
-  const summary = JSON.parse(raw) as CollectionSummary;
-  const current = store.get(job.id)!;
-  if (current.cancelRequested && summary.groupsAttempted < summary.totalGroups) {
-    store.update(job.id, 'cancelled', { result: { recordsReceived: summary.recordsReceived, attempted: summary.groupsAttempted } });
-    await sendNotification(job, `⏹ Bright Data остановлен перед следующим запросом. Получено ${summary.recordsReceived} записей. /brightdata status`);
-    return;
+async function validateAcquisition(job: BrightDataJob, store: BrightDataJobStore, directory: string, summary: CollectionSummary): Promise<string> {
+  const proof = resolveBrightDataAcquisition({ controlDb: store.dbPath, jobId: job.id, sourceRunId: job.runId });
+  if (!proof.context.acquisition || job.result?.recordsReceived !== summary.recordsReceived) {
+    throw new Error('Missing or inconsistent Bright Data acquisition proof');
   }
-  validateCollection(job, summary);
-  store.update(job.id, 'classifying', { result: { recordsReceived: summary.recordsReceived } });
-  // Uses the existing AI router, dedup, extraction and canonical ingestion.
-  await runScript('brightdata-classify', [], {
-    ...vars, BRIGHTDATA_SOURCE_RUN_ID: job.runId,
-    BRIGHTDATA_RUN_ID: `${job.runId}_ai`,
-  });
-  const reportPath = path.join(outputDir, `${job.runId}_ai_group_report.json`);
-  const report = JSON.parse(await fs.readFile(reportPath, 'utf8')) as Record<string, unknown>;
-  store.update(job.id, 'completed', { result: {
-    recordsReceived: summary.recordsReceived, groupsAttempted: summary.groupsAttempted,
-    totalUniqueSupply: report.totalUniqueSupply, totalUniqueDemand: report.totalUniqueDemand,
-    classificationCounts: report.classificationCounts,
-  } });
-  await sendNotification(job, `✅ Bright Data: обработано ${summary.recordsReceived} постов из ${summary.groupsAttempted} групп. AI, дедупликация и canonical ingest завершены. /brightdata status`);
+  const names = (await fs.readdir(directory)).filter(name => name.startsWith(`${job.runId}_`) && name.endsWith('_raw.json')).sort();
+  const hash = createHash('sha256');
+  const envelopes: BrightDataRawEnvelope[] = [];
+  for (const name of names) {
+    const bytes = await fs.readFile(path.join(directory, name));
+    hash.update(JSON.stringify([name, createHash('sha256').update(bytes).digest('hex')]));
+    envelopes.push(JSON.parse(bytes.toString('utf8')) as BrightDataRawEnvelope);
+  }
+  proof.validateRaw(envelopes);
+  const groups = new Map(envelopes.map(raw => [raw.request?.input?.[0]?.url, raw]));
+  for (const row of summary.results) {
+    const envelope = groups.get(row.url);
+    const records = envelope?.records ?? envelope?.response;
+    if (!Array.isArray(records) || row.httpStatus !== envelope?.status || row.recordsReceived !== records.length || row.recordsReturned !== records.length ||
+        row.status !== (records.length ? 'success' : 'no_records')) {
+      throw new Error('Bright Data summary does not match the completed raw cohort');
+    }
+    groups.delete(row.url);
+  }
+  if (groups.size || (job.groupIds.length && envelopes.some(raw => !job.groupIds.includes(raw.request?.input?.[0]?.url?.split('/').pop() ?? '')))) {
+    throw new Error('Bright Data raw groups differ from the original collection plan');
+  }
+  const digest = hash.digest('hex');
+  if (job.result?.rawDigest !== undefined && job.result.rawDigest !== digest) {
+    throw new Error('Bright Data raw cohort changed since validation');
+  }
+  return digest;
+}
+
+async function reportVersion(filename: string): Promise<string | null> {
+  try {
+    const stat = await fs.stat(filename, { bigint: true });
+    return `${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function validateReport(report: Record<string, unknown>, runId: string, recordsReceived: number): void {
+  const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+  const counts = report.classificationCounts as Record<string, unknown> | undefined;
+  const supply = report.supplyStats as Record<string, unknown> | undefined;
+  const demand = report.demandStats as Record<string, unknown> | undefined;
+  const categories = ['HOUSING_SUPPLY', 'HOUSING_DEMAND', 'HOUSING_ADJACENT', 'IRRELEVANT', 'UNCLASSIFIED'];
+  if (report.runId !== runId || !count(report.totalRaw) || report.totalRaw > recordsReceived ||
+      !count(report.totalUniqueSupply) || !count(report.totalUniqueDemand) || !Array.isArray(report.reports) ||
+      !counts || !categories.every(key => count(counts[key])) || counts.UNCLASSIFIED !== 0 ||
+      categories.reduce((total, key) => total + Number(counts[key]), 0) !== report.totalRaw ||
+      report.totalUniqueSupply > Number(counts.HOUSING_SUPPLY) ||
+      report.totalUniqueDemand > Number(counts.HOUSING_DEMAND) ||
+      !supply || supply.supplyPosts !== counts.HOUSING_SUPPLY || !count(supply.repostClusters) ||
+      supply.repostClusters > Number(counts.HOUSING_SUPPLY) ||
+      supply.repostClusters < report.totalUniqueSupply ||
+      (Number(counts.HOUSING_SUPPLY) > 0 && supply.repostClusters === 0) ||
+      supply.extractedClusters !== supply.repostClusters || !demand || demand.demandPosts !== counts.HOUSING_DEMAND ||
+      demand.extracted !== demand.demandPosts) {
+    throw new Error('Incomplete or invalid Bright Data classification report');
+  }
+  const groupCategories = ['housingSupply', 'housingDemand', 'housingAdjacent', 'irrelevant', 'unclassified'];
+  const totals = [0, 0, 0, 0, 0];
+  const names = new Set<string>();
+  let uniqueSupply = 0;
+  let uniqueDemand = 0;
+  for (const group of report.reports) {
+    if (!group || typeof group !== 'object' ||
+        typeof group.groupName !== 'string' || !group.groupName || names.has(group.groupName) ||
+        !count(group.rawPosts) || group.rawPosts === 0 ||
+        !groupCategories.every(key => count(group[key])) ||
+        groupCategories.reduce((sum, key) => sum + group[key], 0) !== group.rawPosts ||
+        !count(group.uniqueSupply) || !count(group.uniqueDemand) ||
+        group.uniqueSupply > group.housingSupply || group.uniqueDemand > group.housingDemand ||
+        group.firstSeenSupply !== group.uniqueSupply || group.firstSeenDemand !== group.uniqueDemand ||
+        group.duplicateSupplyCount !== group.housingSupply - group.uniqueSupply ||
+        group.duplicateDemandCount !== group.housingDemand - group.uniqueDemand ||
+        !count(group.outOfAreaSupply) || group.outOfAreaSupply > group.housingSupply) {
+      throw new Error('Invalid Bright Data group classification report');
+    }
+    names.add(group.groupName);
+    groupCategories.forEach((key, index) => { totals[index] += group[key]; });
+    uniqueSupply += group.uniqueSupply;
+    uniqueDemand += group.uniqueDemand;
+  }
+  if (categories.some((key, index) => totals[index] !== counts[key]) ||
+      uniqueSupply !== report.totalUniqueSupply || uniqueDemand !== report.totalUniqueDemand) {
+    throw new Error('Bright Data group classification totals do not reconcile');
+  }
+}
+
+interface WorkerDependencies {
+  directory: string;
+  run: typeof runScript;
+  notify: typeof sendNotification;
+}
+
+export async function executeJob(job: BrightDataJob, store: BrightDataJobStore, deps: WorkerDependencies = {
+  directory: outputDir, run: runScript, notify: sendNotification,
+}): Promise<void> {
+  const { directory, run, notify } = deps;
+  const claimed = store.get(job.id);
+  if (!claimed || !['collecting', 'classifying'].includes(job.status) || claimed.status !== job.status ||
+      claimed.runId !== job.runId || claimed.classificationAttempts !== job.classificationAttempts) {
+    throw new Error('Stale Bright Data job claim');
+  }
+  job = claimed;
+  const notifySafely = async (message: string) => {
+    try { await notify(job, message); }
+    catch (error) { console.warn('Bright Data notification failed:', error); }
+  };
+  let retryableClassification = false;
+  const reportPath = path.join(directory, `${job.runId}_ai_group_report.json`);
+  try {
+    if (!process.env.DATABASE_PATH) throw new Error('DATABASE_PATH missing on worker');
+    await fs.mkdir(directory, { recursive: true });
+    const vars = {
+      BRIGHTDATA_START_DATE: job.startDate, BRIGHTDATA_END_DATE: job.endDate,
+      BRIGHTDATA_RECORD_BUDGET: String(job.budget), BRIGHTDATA_PER_GROUP_LIMIT: String(job.perGroupLimit),
+      BRIGHTDATA_RUN_ID: job.runId, BRIGHTDATA_OUTPUT_DIR: directory,
+      BRIGHTDATA_STRICT_BUDGET: 'true', BRIGHTDATA_CONTROL_JOB_ID: job.id,
+      BRIGHTDATA_CONTROL_DB: store.dbPath,
+    };
+    const recovering = job.status === 'classifying';
+    if (!recovering) {
+      if (!process.env.BRIGHTDATA_API_KEY) throw new Error('BRIGHTDATA_API_KEY missing on worker');
+      if (!job.resumeExisting) store.quota.assertAvailable(job.bucket, job.budget);
+      await run('brightdata-batch-test', buildCollectionArgs(job), vars);
+    }
+    const raw = await fs.readFile(path.join(directory, `${job.runId}_summary.json`), 'utf8');
+    const summary = JSON.parse(raw) as CollectionSummary;
+    const current = store.get(job.id)!;
+    if (!recovering && current.cancelRequested && summary.groupsAttempted < summary.totalGroups) {
+      store.update(job.id, 'cancelled', { result: { recordsReceived: summary.recordsReceived, attempted: summary.groupsAttempted } });
+      await notifySafely(`⏹ Bright Data остановлен перед следующим запросом. Получено ${summary.recordsReceived} записей. /brightdata status`);
+      return;
+    }
+    validateCollection(job, summary);
+    const scheduled = !job.resumeExisting && store.isScheduledJob(job.id);
+    const acquisition = recovering
+      ? { sourceRunId: job.result?.sourceRunId, acquiredAt: job.result?.acquiredAt }
+      : scheduled ? { sourceRunId: job.runId, acquiredAt: new Date().toISOString() } : {};
+    const collectionGroups = summary.results.map(({ name, url, status, recordsReceived, recordsReturned, httpStatus }) =>
+      ({ name, url, status, recordsReceived, recordsReturned, httpStatus }));
+    if (!recovering) store.beginClassification(job.id, { ...acquisition, recordsReceived: summary.recordsReceived, collectionGroups });
+    if (recovering && (!scheduled || current.cancelRequested)) throw new Error('Classification recovery is not eligible');
+    let rawDigest: string | undefined;
+    if (scheduled) {
+      const validated = store.get(job.id)!;
+      rawDigest = await validateAcquisition(validated, store, directory, summary);
+      store.update(job.id, 'classifying', { result: { ...validated.result, rawDigest } });
+    }
+    if (summary.recordsReceived === 0) {
+      store.update(job.id, 'completed', { result: {
+        ...acquisition, rawDigest, recordsReceived: 0, groupsAttempted: summary.groupsAttempted, empty: true,
+        totalUniqueSupply: 0, totalUniqueDemand: 0, classificationCounts: {}, groupReports: [], collectionGroups,
+      } });
+      await notifySafely('✅ Bright Data: сбор завершён, новых записей от провайдера нет.');
+      return;
+    }
+    const previousReport = await reportVersion(reportPath);
+    if (scheduled && previousReport) {
+      throw new Error('Prior classification report exists; canonical commit must be reviewed before replay');
+    }
+    if (recovering && store.get(job.id)?.cancelRequested) throw new Error('Classification recovery cancelled');
+    retryableClassification = true;
+    // Uses the existing AI router, dedup, extraction and canonical ingestion.
+    await run('brightdata-classify', [], {
+      ...vars, BRIGHTDATA_SOURCE_RUN_ID: job.runId, BRIGHTDATA_REPLAY_FILE: '',
+      BRIGHTDATA_RUN_ID: `${job.runId}_ai`, CLASSIFY_LIMIT: '0', SKIP_LLM_EXTRACTION: 'false',
+      ...(scheduled ? { BRIGHTDATA_API_KEY: '' } : {}),
+    });
+    // A successful child may already have committed canonical ingestion. Treat
+    // inconsistent completion evidence as operator review, not a blind replay.
+    retryableClassification = false;
+    const currentReport = await reportVersion(reportPath);
+    if (!currentReport || currentReport === previousReport) throw new Error('Missing or stale Bright Data classification report');
+    const report = JSON.parse(await fs.readFile(reportPath, 'utf8')) as Record<string, unknown>;
+    if (scheduled) validateReport(report, `${job.runId}_ai`, summary.recordsReceived);
+    store.update(job.id, 'completed', { result: {
+      ...acquisition, rawDigest, recordsReceived: summary.recordsReceived, groupsAttempted: summary.groupsAttempted,
+      totalUniqueSupply: report.totalUniqueSupply, totalUniqueDemand: report.totalUniqueDemand,
+      classificationCounts: report.classificationCounts, groupReports: report.reports, collectionGroups,
+    } });
+    await notifySafely(`✅ Bright Data: обработано ${summary.recordsReceived} постов из ${summary.groupsAttempted} групп. AI, дедупликация и canonical ingest завершены. /brightdata status`);
+  } catch (error) {
+    let message = error instanceof Error ? error.message : String(error);
+    const previous = store.get(job.id);
+    if (previous?.status === 'classifying') {
+      if (retryableClassification && store.isScheduledJob(job.id)) {
+        // The classifier emits the report before canonical ingestion. Once it
+        // exists, a crash can mean either rollback or a successful commit.
+        try {
+          if (await reportVersion(reportPath)) {
+            retryableClassification = false;
+            message += '; classification report exists, canonical commit requires review';
+          }
+        } catch {
+          retryableClassification = false;
+          message += '; cannot verify classification report state';
+        }
+      }
+      store.classificationFailed(job.id, message, new Date(), retryableClassification);
+    } else if (previous?.status === 'collecting') {
+      const review = store.quota.hasJobRequests(job.id) || job.resumeExisting;
+      store.update(job.id, review ? 'needs_review' : 'failed', { error: message });
+    } else { throw error; }
+    const status = store.get(job.id)?.status;
+    console.error(`Bright Data ${job.id}: ${message}`);
+    await notifySafely(`⚠️ Bright Data ${status === 'queued' ? 'повторит классификацию' : status === 'needs_review' ? 'требует проверки оператором' : 'ошибка сбора'}: ${message.slice(0, 300)}. /brightdata status`);
+  }
 }
 
 async function main(): Promise<void> {
   const store = new BrightDataJobStore();
   const interrupted = store.recoverInterrupted();
-  if (interrupted) console.error(`Bright Data: ${interrupted} interrupted jobs need review before more paid requests`);
+  if (interrupted) console.error(`Bright Data: recovered ${interrupted} interrupted jobs (classification retry or operator review)`);
   let stopping = false;
   process.once('SIGTERM', () => { stopping = true; });
   process.once('SIGINT', () => { stopping = true; });
+  let lastRecovery = 0;
   try {
     while (!stopping) {
+      if (Date.now() - lastRecovery >= 60000 && store.quota.openRequests().length) {
+        lastRecovery = Date.now();
+        try {
+          await runScript('brightdata-batch-test', ['--recover-controlled'], {
+            BRIGHTDATA_CONTROL_DB: process.env.BRIGHTDATA_CONTROL_DB ?? path.resolve('data/brightdata/control.sqlite'),
+            BRIGHTDATA_OUTPUT_DIR: outputDir,
+          });
+        } catch (error) { console.warn('Bright Data GET recovery failed:', error); }
+      }
+      if (process.env.BRIGHTDATA_SCHEDULE_ENABLED === 'true') store.scheduleTick();
       const job = store.claimNext();
       if (job) {
-        try {
-          await execute(job, store);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          const previous = store.get(job.id);
-          // Collection could have caused a billable request before an error;
-          // never auto-submit another job until an operator inspects the files.
-          const review = previous?.status === 'collecting';
-          store.update(job.id, review ? 'needs_review' : 'failed', { error: message });
-          console.error(`Bright Data ${job.id}: ${message}`);
-          await sendNotification(job, `⚠️ Bright Data ${review ? 'требует проверки перед новым платным запуском' : 'ошибка AI/загрузки'}: ${message.slice(0, 300)}. /brightdata status`);
-        }
+        await executeJob(job, store);
       } else {
         await new Promise((resolve) => setTimeout(resolve, 2000));
       }

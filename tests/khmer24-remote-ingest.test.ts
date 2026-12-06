@@ -1,4 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type { Api } from 'grammy';
 import { createContainer } from '../src/container';
@@ -8,6 +11,7 @@ import { buildApiServer } from '../src/modules/api/server';
 import * as khmer24Scraper from '../src/modules/parser/khmer24.scraper';
 import { ingestKhmer24Listings } from '../src/modules/parser/khmer24-ingestion';
 import { AlertService } from '../src/services/alert.service';
+import { runKhmer24Tick } from '../src/modules/parser/khmer24-schedule';
 
 describe('Khmer24 Mac-to-VPS raw ingest', () => {
   let db: DatabaseSync;
@@ -54,6 +58,8 @@ describe('Khmer24 Mac-to-VPS raw ingest', () => {
       payload: { ...payload, target: { ...payload.target, city: 'phnom_penh' } } })).statusCode).toBe(400);
     expect((await app.inject({ method: 'POST', url: target, headers,
       payload: { ...payload, listings: [{ ...payload.listings[0], source_url: 'https://evil.example/adid-12345678' }] } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'POST', url: target, headers,
+      payload: { ...payload, listings: [{ ...payload.listings[0], source_text_origin: 'khmer24_json_ld_product' }] } })).statusCode).toBe(400);
   });
 
   it('ingests a raw post to canonical source once, then recognizes replay without another LLM call', async () => {
@@ -72,13 +78,130 @@ describe('Khmer24 Mac-to-VPS raw ingest', () => {
     expect(count.n).toBe(1);
   });
 
+  it('acknowledges delayed scheduled batches without replacing a newer acquisition', async () => {
+    (env as { K24_INGEST_TOKEN?: string }).K24_INGEST_TOKEN = 'k'.repeat(40);
+    const headers = { authorization: `Bearer ${'k'.repeat(40)}` };
+    const url = '/api/v1/internal/khmer24/ingest';
+    const listing = { ...payload.listings[0], source_url: 'https://www.khmer24.com/en/property/fenced-adid-89123501' };
+    const scheduled = (runId: string, batchId: string, acquiredAt: string, raw_text: string) => ({
+      ...payload, runId, batchId, acquiredAt, listings: [{ ...listing, raw_text }],
+    });
+    const newer = scheduled('2026-12-03T13:00', '59d77b03-d688-4dc1-ab5d-cfa3784ac051', '2026-12-03T06:05:00.000Z', 'New acquisition $550/month');
+    const older = scheduled('2026-12-03T09:00', '59d77b03-d688-4dc1-ab5d-cfa3784ac052', '2026-12-03T02:05:00.000Z', 'Old acquisition $400/month');
+    const read = () => db.prepare(`SELECT raw_text,raw_payload_json,content_hash,media_hash,classification,last_seen_at FROM source_items WHERE external_id='89123501'`).get();
+    expect((await app.inject({ method: 'POST', url, headers, remoteAddress: '192.0.2.34', payload: newer })).statusCode).toBe(200);
+    const state = read();
+    expect(state).toMatchObject({ raw_text: newer.listings[0].raw_text, last_seen_at: newer.acquiredAt });
+    const enrich = jest.mocked(khmer24Scraper.enrichListingsWithLLM);
+    const calls = enrich.mock.calls.length;
+    const response = await app.inject({ method: 'POST', url, headers, remoteAddress: '192.0.2.34', payload: older });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ unchangedSourceItems: 1, errors: [] });
+    expect(read()).toEqual(state);
+    expect(enrich.mock.calls.length).toBe(calls);
+  });
+
+  it('acknowledges identical scheduled batch replay and rejects conflicting content atomically', async () => {
+    const initialRole = env.HOMEASY_DEPLOYMENT_ROLE;
+    (env as { HOMEASY_DEPLOYMENT_ROLE?: string }).HOMEASY_DEPLOYMENT_ROLE = 'vps';
+    try {
+      (env as { K24_INGEST_TOKEN?: string }).K24_INGEST_TOKEN = 'k'.repeat(40);
+      const scheduled = { ...payload, runId: '2026-12-02T09:00', batchId: '59d77b03-d688-4dc1-ab5d-cfa3784ac055',
+        acquiredAt: '2026-12-02T02:05:00.000Z', listings: [{ ...payload.listings[0], source_url: 'https://www.khmer24.com/en/property/receipt-adid-89123503' }] };
+      const request = { method: 'POST' as const, url: '/api/v1/internal/khmer24/ingest',
+        remoteAddress: '192.0.2.35', headers: { authorization: `Bearer ${'k'.repeat(40)}` }, payload: scheduled };
+      const [first, replay] = await Promise.all([app.inject(request), app.inject(request)]);
+      expect(first.statusCode).toBe(200);
+      expect(replay.statusCode).toBe(200);
+      expect(replay.json()).toEqual(first.json());
+      expect(first.json()).toMatchObject({ runId: scheduled.runId, batchId: scheduled.batchId, acquiredAt: scheduled.acquiredAt });
+      const conflict = await app.inject({ ...request, payload: { ...scheduled, listings: [{ ...scheduled.listings[0], source_url: 'https://www.khmer24.com/en/property/conflict-adid-89123504' }] } });
+      expect(conflict.statusCode).toBe(409);
+      expect(db.prepare("SELECT count(*) AS n FROM source_items WHERE external_id = '89123504'").get()).toEqual({ n: 0 });
+      expect(db.prepare("SELECT count(*) AS n FROM khmer24_batch_receipts WHERE batch_id = ?").get(scheduled.batchId)).toEqual({ n: 1 });
+    } finally { (env as { HOMEASY_DEPLOYMENT_ROLE?: string }).HOMEASY_DEPLOYMENT_ROLE = initialRole; }
+  });
+
+  it('delivers a real scheduled multi-chunk acquisition through Fastify and recovers a lost committed ACK', async () => {
+    const initialRole = env.HOMEASY_DEPLOYMENT_ROLE;
+    (env as { HOMEASY_DEPLOYMENT_ROLE?: string }).HOMEASY_DEPLOYMENT_ROLE = 'vps';
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'k24-e2e-'));
+    try {
+      const token = 'k'.repeat(40);
+      env.K24_INGEST_TOKEN = token;
+      const now = new Date('2026-12-01T09:01:00+07:00');
+      const runId = '2026-12-01T09:00';
+      const collect = jest.fn(async () => Array.from({ length: 6 }, (_, i) => ({
+        ...payload.listings[0], source_url: `https://www.khmer24.com/en/property/e2e-adid-${89123600 + i}`, raw_text: `Fixture ${i}`,
+      })));
+      const sent: string[] = [];
+      const transport: typeof fetch = async (input, init) => {
+        const url = new URL(String(input)).pathname;
+        const body = String(init?.body);
+        const response = await app.inject({ method: 'POST', url, remoteAddress: '192.0.2.36',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, payload: body });
+        expect(response.statusCode).toBe(200);
+        if (url.endsWith('/ingest')) {
+          sent.push(body);
+          if (sent.length === 2) throw new Error('Fixture lost response after server commit');
+        }
+        return new Response(response.body, { status: response.statusCode });
+      };
+      const options = { directory, url: 'https://example.test/api/v1/internal/khmer24/ingest', token, collect, transport };
+      await runKhmer24Tick({ ...options, now });
+      expect(db.prepare('SELECT count(*) AS n FROM khmer24_batch_receipts WHERE run_id=?').get(runId)).toEqual({ n: 2 });
+      const readSummary = () => JSON.parse((db.prepare('SELECT summary_json FROM khmer24_run_receipts WHERE run_id=?').get(runId) as { summary_json: string }).summary_json);
+      expect(readSummary()).toMatchObject({ collection: 'success', delivery: 'error', collected: 6 });
+      await runKhmer24Tick({ ...options, now: new Date(now.getTime() + 5 * 60_000) });
+      expect(collect).toHaveBeenCalledTimes(1);
+      expect(sent).toHaveLength(3);
+      expect(sent[2]).toEqual(sent[1]);
+      expect(readSummary()).toMatchObject({ collection: 'success', delivery: 'delivered', collected: 6, deliveryFailures: 1 });
+      expect(db.prepare('SELECT count(*) AS n FROM source_acquisition_observations WHERE method=? AND acquisition_run_key=?').get('KHMER24_SCRAPER', runId)).toEqual({ n: 6 });
+    } finally {
+      (env as { HOMEASY_DEPLOYMENT_ROLE?: string }).HOMEASY_DEPLOYMENT_ROLE = initialRole;
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('fences a scheduled acquisition when newer data arrives during asynchronous enrichment', async () => {
+    (env as { K24_INGEST_TOKEN?: string }).K24_INGEST_TOKEN = 'k'.repeat(40);
+    const headers = { authorization: `Bearer ${'k'.repeat(40)}` };
+    const url = '/api/v1/internal/khmer24/ingest';
+    const listing = { ...payload.listings[0], source_url: 'https://www.khmer24.com/en/property/race-adid-89123502' };
+    const older = { ...payload, runId: '2026-12-03T09:00', batchId: '59d77b03-d688-4dc1-ab5d-cfa3784ac053', acquiredAt: '2026-12-03T02:05:00.000Z', listings: [{ ...listing, raw_text: 'Old $400/month' }] };
+    const newer = { ...payload, runId: '2026-12-03T13:00', batchId: '59d77b03-d688-4dc1-ab5d-cfa3784ac054', acquiredAt: '2026-12-03T06:05:00.000Z', listings: [{ ...listing, raw_text: 'New $550/month' }] };
+    let unblock!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const gate = new Promise<void>((resolve) => { unblock = resolve; });
+    jest.mocked(khmer24Scraper.enrichListingsWithLLM).mockImplementationOnce(async (listings) => {
+      entered();
+      await gate;
+      return listings.map((entry) => ({ ...entry, is_real_estate: true }));
+    });
+    const pending = app.inject({ method: 'POST', url, headers, remoteAddress: '192.0.2.34', payload: older });
+    // The initial schema rejects this metadata before invoking enrichment.
+    await Promise.race([started, pending.then(() => { throw new Error('Old request did not reach enrichment'); })]);
+    try {
+      expect((await app.inject({ method: 'POST', url, headers, remoteAddress: '192.0.2.34', payload: newer })).statusCode).toBe(200);
+    } finally { unblock(); }
+    expect((await pending).statusCode).toBe(200);
+    expect(db.prepare(`SELECT raw_text,last_seen_at FROM source_items WHERE external_id='89123502'`).get()).toEqual({
+      raw_text: newer.listings[0].raw_text, last_seen_at: newer.acquiredAt,
+    });
+  });
+
   it('keeps enrichment paired to the right source version when a batch repeats one detail URL', async () => {
     (env as { K24_INGEST_TOKEN?: string }).K24_INGEST_TOKEN = 'k'.repeat(40);
     const url = 'https://www.khmer24.com/en/property/repeated-adid-89123457';
-    const first = { ...payload.listings[0], source_url: url, raw_text: 'Version one $410/month' };
-    const second = { ...first, raw_text: 'Version two $420/month' };
+    const first = { ...payload.listings[0], source_url: url, raw_text: 'Version one $410/month',
+      source_title: 'Original first heading', source_text_origin: 'khmer24_json_ld_product' as const };
+    const second = { ...first, raw_text: 'Version two $420/month',
+      source_title: 'Original second heading', source_text_origin: 'khmer24_dom_detail' as const };
     jest.mocked(khmer24Scraper.enrichListingsWithLLM).mockImplementationOnce(async (listings) =>
-      listings.map((listing, index) => ({ ...listing, title: `Enriched version ${index + 1}`, is_real_estate: true })));
+      listings.map((listing, index) => ({ ...listing, title: `Enriched version ${index + 1}`, is_real_estate: true,
+        source_title: 'Generated heading', source_text_origin: undefined, raw_text: 'Generated body' })));
 
     const response = await app.inject({
       method: 'POST', url: '/api/v1/internal/khmer24/ingest',
@@ -93,9 +216,11 @@ describe('Khmer24 Mac-to-VPS raw ingest', () => {
     expect(versions.map((version) => ({
       rawText: version.raw_text,
       enrichedTitle: (JSON.parse(version.raw_payload_json) as { listing: { title: string } }).listing.title,
+      sourceTitle: JSON.parse(version.raw_payload_json).listing.source_title,
+      sourceOrigin: JSON.parse(version.raw_payload_json).listing.source_text_origin,
     }))).toEqual([
-      { rawText: first.raw_text, enrichedTitle: 'Enriched version 1' },
-      { rawText: second.raw_text, enrichedTitle: 'Enriched version 2' },
+      { rawText: first.raw_text, enrichedTitle: 'Enriched version 1', sourceTitle: first.source_title, sourceOrigin: first.source_text_origin },
+      { rawText: second.raw_text, enrichedTitle: 'Enriched version 2', sourceTitle: second.source_title, sourceOrigin: second.source_text_origin },
     ]);
   });
 
@@ -122,7 +247,9 @@ describe('Khmer24 Mac-to-VPS raw ingest', () => {
     });
 
     expect(response.statusCode).toBe(200);
-    expect(enrich).toHaveBeenLastCalledWith([first, last], { inclusive: true });
+    expect(enrich).toHaveBeenLastCalledWith([
+      { ...first, source_title: first.title }, { ...last, source_title: last.title },
+    ], { inclusive: true });
     const versions = db.prepare(`SELECT s.external_id, v.raw_payload_json
       FROM source_item_versions v JOIN source_items s ON s.id = v.source_item_id
       WHERE s.external_id IN ('89123459', '89123460') ORDER BY s.external_id`).all() as {

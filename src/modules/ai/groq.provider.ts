@@ -57,6 +57,7 @@ export class GroqProvider implements AiProvider {
         response_format: { type: 'json_object' },
         temperature: params.temperature ?? 0.1,
         max_completion_tokens: params.maxOutputTokens ?? 1000,
+        ...(model.startsWith('openai/gpt-oss-') ? { reasoning_effort: 'low', include_reasoning: false } : {}),
       }),
     });
 

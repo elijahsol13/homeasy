@@ -78,6 +78,20 @@ describe('Khmer24: AI batch enrichment (enrichListingsWithLLM)', () => {
     expect(result.bedrooms).toBe(2);
   });
 
+  test('attributes attempts to original listing indices across filtering and batch boundaries', async () => {
+    const attempt = { stage: 'SUPPLY_EXTRACTION', callId: 'test-call', attemptIndex: 0 };
+    mockedBatch.mockImplementation(async (inputs, _notes, observe) => {
+      for (const input of inputs) observe(input.id, attempt);
+      return new Map();
+    });
+    const listings = [makeListing({ title: 'Selling my Honda motorbike', description: 'Low mileage, negotiable price' }),
+      ...Array.from({ length: 7 }, () => makeListing())];
+    const observe = jest.fn();
+    await enrichListingsWithLLM(listings, { inclusive: true, onAttempt: observe });
+    expect(mockedBatch).toHaveBeenCalledTimes(2);
+    expect(observe.mock.calls).toEqual(Array.from({ length: 7 }, (_, index) => [index + 1, attempt]));
+  });
+
   test('sends verbatim source title/body to AI and preserves the title for canonical room checks', async () => {
     mockedBatch.mockResolvedValue(new Map([[0, makeLlmResult({ bedrooms: 1 })]]));
     const source = makeListing({
@@ -99,6 +113,75 @@ describe('Khmer24: AI batch enrichment (enrichListingsWithLLM)', () => {
     mockedBatch.mockResolvedValue(new Map([[0, makeLlmResult()]]));
     const [result] = await enrichListingsWithLLM([makeListing({ title: '3 Bedrooms Villa' })]);
     expect(result.source_title).toBe('3 Bedrooms Villa');
+  });
+
+  test('legacy and previously generated locations are never reused as platform evidence', async () => {
+    mockedBatch.mockResolvedValue(new Map([[0, makeLlmResult({ location: 'Chreav' })]]));
+    const [first] = await enrichListingsWithLLM([makeListing({
+      title: 'House for rent in Siem Reap', raw_text: '$350/month', location: undefined,
+    })]);
+    const [second] = await enrichListingsWithLLM([RawListingSchema.parse(first)]);
+    expect(first.location).toBeUndefined();
+    expect(second.location).toBeUndefined();
+    await enrichListingsWithLLM([makeListing({ location: 'Svay Dangkum' })]);
+    for (const call of mockedBatch.mock.calls) {
+      expect(call[0][0].platformMetadata).not.toHaveProperty('platform_location');
+    }
+  });
+
+  test('retains seller address provenance without treating it as the property address', async () => {
+    mockedBatch.mockResolvedValue(new Map([[0, makeLlmResult()]]));
+    const original = RawListingSchema.parse({ ...makeListing(),
+      source_location: 'Chreav', source_location_origin: 'khmer24_json_ld_seller_address',
+      location: 'Chreav',
+    });
+    const [result] = await enrichListingsWithLLM([original]);
+    expect(result).toMatchObject({ source_location: 'Chreav',
+      source_location_origin: 'khmer24_json_ld_seller_address' });
+    expect(mockedBatch.mock.calls[0][0][0].platformMetadata).not.toHaveProperty('platform_location');
+  });
+
+  test('uses the original property district instead of a seller address in another city', async () => {
+    mockedBatch.mockResolvedValue(new Map([[0, makeLlmResult({ location: 'BKK1' })]]));
+    const [result] = await enrichListingsWithLLM([makeListing({
+      source_title: 'House for rent in Sala Kamreuk, Siem Reap',
+      raw_text: '$350/month', location: 'BKK1',
+      source_location: 'BKK1', source_location_origin: 'khmer24_json_ld_seller_address',
+    })]);
+    expect(result).toMatchObject({ city: 'siem_reap', location: 'Sala Kamreuk', source_location: 'BKK1' });
+  });
+
+  test('does not treat a legacy translated heading as original district evidence', async () => {
+    mockedBatch.mockResolvedValue(new Map([[0, makeLlmResult({ location: 'Chreav' })]]));
+    const [result] = await enrichListingsWithLLM([makeListing({
+      title: 'House in Chreav', raw_text: 'House for rent in Siem Reap',
+      is_real_estate: true, source_title: undefined, location: 'Chreav',
+    })]);
+    expect(result.source_title).toBeUndefined();
+    expect(result.location).toBeUndefined();
+  });
+
+  test('does not submit a saved display description as a missing original body', async () => {
+    mockedBatch.mockResolvedValue(new Map([[0, makeLlmResult()]]));
+    const [result] = await enrichListingsWithLLM([makeListing({
+      source_title: 'House for rent in Siem Reap', raw_text: undefined,
+      description: 'House for rent in Chreav with 4 bedrooms.',
+      review_status: 'pending', is_real_estate: null,
+    })], { inclusive: true });
+    expect(mockedBatch.mock.calls[0][0][0].text).toBe('House for rent in Siem Reap');
+    expect(result.raw_text).toBeUndefined();
+    expect(result.location).toBeUndefined();
+  });
+
+  test('does not reject a saved housing source based on a generated display heading', async () => {
+    mockedBatch.mockResolvedValue(new Map([[0, makeLlmResult()]]));
+    const [result] = await enrichListingsWithLLM([makeListing({
+      title: 'Selling my Honda motorbike', description: 'Low mileage, negotiable price',
+      source_title: 'House for rent in Siem Reap', raw_text: 'House for rent, $350/month',
+      review_status: 'pending', is_real_estate: null,
+    })], { inclusive: true });
+    expect(mockedBatch).toHaveBeenCalledTimes(1);
+    expect(result.is_real_estate).toBe(true);
   });
 
   test('sends listings in micro-batches of 6 to conserve Gemini quota', async () => {

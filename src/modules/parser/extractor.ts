@@ -1,7 +1,7 @@
 import { DISTRICTS, type CityKey, type PropertyCategory } from '../../config/settings';
 import { findCanonicalLocation } from '../../config/locations';
 import { khrToUsdCents, normalizeLocationString, normalizePriceString, usdToUsdCents } from './normalizer';
-import { extractCanonicalListingsBatch } from './canonical-listing-extractor';
+import { extractCanonicalListingsBatch, type ListingExtractionObserver, type ListingRetryObserver } from './canonical-listing-extractor';
 import { toLegacyListingExtraction } from './canonical-listing-adapter';
 import type { ListingExtraction } from './listing-extraction';
 import { createAiRouter, validateCompleteBatchItems } from '../ai';
@@ -335,6 +335,8 @@ export async function extractListingsBatchWithLLM(
     platformMetadata?: Record<string, string | number | boolean | null>;
   }>,
   sourceNotes?: string,
+  onAttempt?: ListingExtractionObserver,
+  onRetry?: ListingRetryObserver,
 ): Promise<Map<string | number, LLMExtractedListing>> {
   const results = new Map<string | number, LLMExtractedListing>();
   if (!items.length) return results;
@@ -343,6 +345,8 @@ export async function extractListingsBatchWithLLM(
       id: item.id, text: prepareLlmInput(item.text), platformMetadata: item.platformMetadata,
     })),
     sourceNotes,
+    onAttempt,
+    onRetry,
   );
   for (const [id, facts] of extracted) results.set(id, toLegacyListingExtraction(facts));
   return results;

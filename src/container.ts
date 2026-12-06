@@ -25,6 +25,9 @@ import { CanonicalAlertsRepository } from './database/repositories/canonical-ale
 import { CanonicalAlertsService } from './services/canonical-alerts.service';
 import { CanonicalReviewAlertsRepository } from './database/repositories/canonical-review-alerts.repo';
 import { CanonicalReviewAlertsService } from './services/canonical-review-alerts.service';
+import { WeeklySourceReportService, buildWeeklySourceReport } from './services/weekly-source-report.service';
+import { brightDataControlPath } from './services/brightdata-job-control';
+import { env } from './config/env';
 
 export interface AppContainer {
   db: DatabaseSync;
@@ -37,6 +40,7 @@ export interface AppContainer {
   canonicalAlertsService: CanonicalAlertsService;
   canonicalReviewAlertsRepo: CanonicalReviewAlertsRepository;
   canonicalReviewAlertsService: CanonicalReviewAlertsService;
+  weeklySourceReportService: WeeklySourceReportService;
   filtersRepo: FiltersRepository;
   favoritesRepo: FavoritesRepository;
   metricsRepo: MetricsRepository;
@@ -76,6 +80,10 @@ export function createContainer(options?: CreateContainerOptions): AppContainer 
   const analyticsRepo = new AnalyticsRepository(db);
   const notifierService = new NotifierService(options?.api);
   const alertService = new AlertService(options?.api);
+  const recipient = env.WEEKLY_SOURCE_REPORT_ENABLED ? env.WEEKLY_SOURCE_REPORT_RECIPIENT_ID : undefined;
+  const weeklySourceReportService = new WeeklySourceReportService(db, recipient ? [recipient] : [],
+    (id, body) => alertService.sendWeeklySourceReport(id, body),
+    deadline => buildWeeklySourceReport(db, deadline, brightDataControlPath()));
   const matcherService = new MatcherService(filtersRepo, usersRepo, propertiesRepo, notifierService,
     canonicalListingRepo);
   const canonicalAlertsService = new CanonicalAlertsService(canonicalAlertsRepo, canonicalListingRepo, matcherService, notifierService);
@@ -100,6 +108,7 @@ export function createContainer(options?: CreateContainerOptions): AppContainer 
     canonicalAlertsService,
     canonicalReviewAlertsRepo,
     canonicalReviewAlertsService,
+    weeklySourceReportService,
     filtersRepo,
     favoritesRepo,
     metricsRepo,

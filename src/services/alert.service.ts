@@ -1,5 +1,6 @@
-import { Api } from 'grammy';
+import { Api, GrammyError } from 'grammy';
 import { env } from '../config/env';
+import type { WeeklySendResult } from './weekly-source-report.service';
 
 /**
  * Standardized In-App Alerting Service for HomEasy.
@@ -19,6 +20,24 @@ export class AlertService {
    */
   setApi(api: Api): void {
     this.api = api;
+  }
+
+  /** One accountable plain-text attempt. A rejected promise denotes an uncertain outcome. */
+  async sendWeeklySourceReport(recipient: number, body: string): Promise<WeeklySendResult> {
+    if (!this.api || !Number.isSafeInteger(recipient) || recipient <= 0) return { status: 'failed' };
+    try {
+      await this.api.sendMessage(recipient, body);
+      return { status: 'sent' };
+    } catch (error) {
+      if (error instanceof GrammyError) {
+        const seconds = error.parameters.retry_after;
+        if (error.error_code === 429 && typeof seconds === 'number' && Number.isSafeInteger(seconds * 1000) && seconds > 0) {
+          return { status: 'retry', retryAfterMs: seconds * 1000 };
+        }
+        return { status: 'failed' };
+      }
+      throw new Error('Weekly report delivery uncertain');
+    }
   }
 
   /**

@@ -96,4 +96,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        # camoufox.server closes its driver and waits for BrowserServer before
+        # re-raising this signal on normal, intentional shutdown.
+        pass

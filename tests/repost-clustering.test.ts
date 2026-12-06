@@ -63,6 +63,27 @@ describe('RepostClusteringService', () => {
 
   afterEach(() => db.close());
 
+  it.each([
+    ['supply-c', 'HOUSING_DEMAND', 'DEMAND_REPOST'],
+    ['demand-a', 'HOUSING_SUPPLY', 'SUPPLY_REPOST'],
+  ])('reassigns %s to the correct entity type after reclassification', (externalId, classification, entityType) => {
+    const service = new RepostClusteringService(db);
+    service.run('repost-v1', { dryRun: false });
+    const assignment = db.prepare(`SELECT c.id, c.entity_type FROM dedupe_clusters c
+      JOIN dedupe_cluster_members m ON m.cluster_id=c.id
+      JOIN source_items s ON s.id=m.source_item_id WHERE s.external_id=?`);
+    const previous = assignment.get(externalId) as { id: number; entity_type: string };
+    const source = db.prepare('SELECT id FROM source_items WHERE external_id=?').get(externalId) as { id: number };
+    db.prepare('UPDATE source_items SET classification=? WHERE id=?').run(classification, source.id);
+
+    const result = service.runIncremental('repost-v1', [source.id]);
+    const current = assignment.get(externalId) as { id: number; entity_type: string };
+    expect(current.entity_type).toBe(entityType);
+    expect(current.id).not.toBe(previous.id);
+    expect(result.assignments.find(row => row.sourceItemId === source.id)?.clusterId).toBe(current.id);
+    expect(db.prepare('SELECT id FROM dedupe_clusters WHERE id=?').get(previous.id)).toBeUndefined();
+  });
+
   it('clusters reposts, keeps different listings from a shared agent separate, and preserves demand identity', () => {
     const service = new RepostClusteringService(db);
     const preview = service.run('repost-v1', { dryRun: true });

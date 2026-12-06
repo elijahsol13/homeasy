@@ -1,0 +1,758 @@
+{
+  "date": "2026-11-24",
+  "fixture": "reports/homeasy-ai-extraction-stage4-gold-20261023.json",
+  "free_plan": {
+    "authenticated_org_console": "Free $0 Current Plan",
+    "published_and_console_limits": {
+      "rpm": 30,
+      "rpd": 1000,
+      "tpm": 8000,
+      "tpd": 200000
+    },
+    "effective_limits": {
+      "rpm": 24,
+      "rpd": 800,
+      "tpm": 6400,
+      "tpd": 160000,
+      "internal_output_tpm": 800,
+      "request_output": 800
+    }
+  },
+  "totals": {
+    "attempts": 18,
+    "typed_valid": 15,
+    "http_400": 3,
+    "http_429": 0,
+    "http_503": 0,
+    "gold_correct": 24,
+    "gold_checked": 24,
+    "distinct_valid_ids": 6,
+    "local_quota_deferrals_no_network": 1
+  },
+  "models": {
+    "openai/gpt-oss-120b": {
+      "attempts": 7,
+      "typed_valid": 6,
+      "http_400": 1,
+      "http_429": 0,
+      "gold_correct": 10,
+      "gold_checked": 10,
+      "median_valid_latency_ms": 1851.0,
+      "median_valid_output_tokens": 555.5,
+      "observed_overhead_tokens_range": [
+        102,
+        102
+      ],
+      "distinct_valid_ids": [
+        9,
+        20,
+        134,
+        251,
+        293,
+        8609
+      ]
+    },
+    "openai/gpt-oss-20b": {
+      "attempts": 5,
+      "typed_valid": 3,
+      "http_400": 2,
+      "http_429": 0,
+      "gold_correct": 4,
+      "gold_checked": 4,
+      "median_valid_latency_ms": 1315,
+      "median_valid_output_tokens": 596,
+      "observed_overhead_tokens_range": [
+        102,
+        102
+      ],
+      "distinct_valid_ids": [
+        9,
+        20,
+        134
+      ]
+    },
+    "qwen/qwen3.8-27b": {
+      "attempts": 6,
+      "typed_valid": 6,
+      "http_400": 0,
+      "http_429": 0,
+      "gold_correct": 10,
+      "gold_checked": 10,
+      "median_valid_latency_ms": 1281.5,
+      "median_valid_output_tokens": 406.5,
+      "observed_overhead_tokens_range": [
+        17,
+        17
+      ],
+      "distinct_valid_ids": [
+        9,
+        20,
+        134,
+        251,
+        293,
+        8609
+      ]
+    }
+  },
+  "matched_valid_inputs": [
+    {
+      "models": [
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b"
+      ],
+      "shared_scored_ids": [
+        9,
+        20,
+        134
+      ],
+      "shared_gold_facts": 4,
+      "gold_correct_each": 4,
+      "median_latency_ms_by_model": {
+        "openai/gpt-oss-120b": 1924,
+        "openai/gpt-oss-20b": 1315
+      }
+    },
+    {
+      "models": [
+        "openai/gpt-oss-120b",
+        "qwen/qwen3.8-27b"
+      ],
+      "shared_scored_ids": [
+        9,
+        20,
+        134,
+        251,
+        293,
+        8609
+      ],
+      "shared_gold_facts": 10,
+      "gold_correct_each": 10,
+      "median_latency_ms_by_model": {
+        "openai/gpt-oss-120b": 1851.0,
+        "qwen/qwen3.8-27b": 1281.5
+      }
+    },
+    {
+      "models": [
+        "openai/gpt-oss-120b",
+        "gemini-3.5-flash-lite"
+      ],
+      "shared_scored_ids": [
+        9,
+        20,
+        134,
+        251,
+        293
+      ],
+      "shared_gold_facts": 8,
+      "gold_correct_each": 8,
+      "median_latency_ms_by_model": {
+        "openai/gpt-oss-120b": 1924,
+        "gemini-3.5-flash-lite": 1837
+      }
+    },
+    {
+      "models": [
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b"
+      ],
+      "shared_scored_ids": [
+        9,
+        20,
+        134
+      ],
+      "shared_gold_facts": 4,
+      "gold_correct_each": 4,
+      "median_latency_ms_by_model": {
+        "openai/gpt-oss-20b": 1315,
+        "qwen/qwen3.8-27b": 1137
+      }
+    },
+    {
+      "models": [
+        "openai/gpt-oss-20b",
+        "gemini-3.5-flash-lite"
+      ],
+      "shared_scored_ids": [
+        9,
+        20,
+        134
+      ],
+      "shared_gold_facts": 4,
+      "gold_correct_each": 4,
+      "median_latency_ms_by_model": {
+        "openai/gpt-oss-20b": 1315,
+        "gemini-3.5-flash-lite": 1652
+      }
+    },
+    {
+      "models": [
+        "qwen/qwen3.8-27b",
+        "gemini-3.5-flash-lite"
+      ],
+      "shared_scored_ids": [
+        9,
+        20,
+        134,
+        251,
+        293
+      ],
+      "shared_gold_facts": 8,
+      "gold_correct_each": 8,
+      "median_latency_ms_by_model": {
+        "qwen/qwen3.8-27b": 1195,
+        "gemini-3.5-flash-lite": 1837
+      }
+    }
+  ],
+  "attempts": [
+    {
+      "id": 9,
+      "source": "Facebook",
+      "inputTokens": 2427,
+      "outputTokens": 337,
+      "latencyMs": 1100,
+      "model": "qwen/qwen3.8-27b",
+      "reasoning_effort": "default",
+      "status": "typed_valid",
+      "gold_checked": 1,
+      "gold_correct": 1
+    },
+    {
+      "id": 20,
+      "source": "Facebook",
+      "inputTokens": 2478,
+      "outputTokens": 384,
+      "latencyMs": 1195,
+      "model": "qwen/qwen3.8-27b",
+      "reasoning_effort": "default",
+      "status": "typed_valid",
+      "gold_checked": 1,
+      "gold_correct": 1
+    },
+    {
+      "id": 134,
+      "source": "Facebook",
+      "inputTokens": 2519,
+      "outputTokens": 379,
+      "latencyMs": 1137,
+      "model": "qwen/qwen3.8-27b",
+      "reasoning_effort": "default",
+      "status": "typed_valid",
+      "gold_checked": 2,
+      "gold_correct": 2
+    },
+    {
+      "id": 251,
+      "source": "Facebook",
+      "inputTokens": 2572,
+      "outputTokens": 435,
+      "latencyMs": 1538,
+      "model": "qwen/qwen3.8-27b",
+      "reasoning_effort": "default",
+      "status": "typed_valid",
+      "gold_checked": 2,
+      "gold_correct": 2
+    },
+    {
+      "id": 293,
+      "source": "Facebook",
+      "inputTokens": 2567,
+      "outputTokens": 429,
+      "latencyMs": 1368,
+      "model": "qwen/qwen3.8-27b",
+      "reasoning_effort": "default",
+      "status": "typed_valid",
+      "gold_checked": 2,
+      "gold_correct": 2
+    },
+    {
+      "id": 8609,
+      "source": "Facebook",
+      "inputTokens": 2522,
+      "outputTokens": 457,
+      "latencyMs": 1612,
+      "model": "qwen/qwen3.8-27b",
+      "reasoning_effort": "default",
+      "status": "typed_valid",
+      "gold_checked": 2,
+      "gold_correct": 2
+    },
+    {
+      "id": 9,
+      "source": "Facebook",
+      "model": "openai/gpt-oss-20b",
+      "reasoning_effort": "default",
+      "status": "http_400"
+    },
+    {
+      "id": 9,
+      "source": "Facebook",
+      "model": "openai/gpt-oss-120b",
+      "reasoning_effort": "default",
+      "status": "http_400"
+    },
+    {
+      "id": 9,
+      "source": "Facebook",
+      "inputTokens": 2437,
+      "outputTokens": 679,
+      "latencyMs": 1315,
+      "model": "openai/gpt-oss-20b",
+      "reasoning_effort": "low",
+      "status": "typed_valid",
+      "gold_checked": 1,
+      "gold_correct": 1
+    },
+    {
+      "id": 9,
+      "source": "Facebook",
+      "inputTokens": 2437,
+      "outputTokens": 676,
+      "latencyMs": 2062,
+      "model": "openai/gpt-oss-120b",
+      "reasoning_effort": "low",
+      "status": "typed_valid",
+      "gold_checked": 1,
+      "gold_correct": 1
+    },
+    {
+      "id": 20,
+      "source": "Facebook",
+      "inputTokens": 2483,
+      "outputTokens": 596,
+      "latencyMs": 1483,
+      "model": "openai/gpt-oss-20b",
+      "reasoning_effort": "low",
+      "status": "typed_valid",
+      "gold_checked": 1,
+      "gold_correct": 1
+    },
+    {
+      "id": 134,
+      "source": "Facebook",
+      "inputTokens": 2517,
+      "outputTokens": 562,
+      "latencyMs": 1221,
+      "model": "openai/gpt-oss-20b",
+      "reasoning_effort": "low",
+      "status": "typed_valid",
+      "gold_checked": 2,
+      "gold_correct": 2
+    },
+    {
+      "id": 251,
+      "source": "Facebook",
+      "model": "openai/gpt-oss-20b",
+      "reasoning_effort": "low",
+      "status": "http_400",
+      "failure_class": "provider_json_validation"
+    },
+    {
+      "id": 20,
+      "source": "Facebook",
+      "inputTokens": 2483,
+      "outputTokens": 521,
+      "latencyMs": 1778,
+      "model": "openai/gpt-oss-120b",
+      "reasoning_effort": "low",
+      "status": "typed_valid",
+      "gold_checked": 1,
+      "gold_correct": 1
+    },
+    {
+      "id": 134,
+      "source": "Facebook",
+      "inputTokens": 2517,
+      "outputTokens": 558,
+      "latencyMs": 1924,
+      "model": "openai/gpt-oss-120b",
+      "reasoning_effort": "low",
+      "status": "typed_valid",
+      "gold_checked": 2,
+      "gold_correct": 2
+    },
+    {
+      "id": 251,
+      "source": "Facebook",
+      "inputTokens": 2562,
+      "outputTokens": 718,
+      "latencyMs": 2599,
+      "model": "openai/gpt-oss-120b",
+      "reasoning_effort": "low",
+      "status": "typed_valid",
+      "gold_checked": 2,
+      "gold_correct": 2
+    },
+    {
+      "id": 293,
+      "source": "Facebook",
+      "inputTokens": 2554,
+      "outputTokens": 553,
+      "latencyMs": 1768,
+      "model": "openai/gpt-oss-120b",
+      "reasoning_effort": "low",
+      "status": "typed_valid",
+      "gold_checked": 2,
+      "gold_correct": 2
+    },
+    {
+      "id": 8609,
+      "source": "Facebook",
+      "inputTokens": 2520,
+      "outputTokens": 467,
+      "latencyMs": 1535,
+      "model": "openai/gpt-oss-120b",
+      "reasoning_effort": "low",
+      "status": "typed_valid",
+      "gold_checked": 2,
+      "gold_correct": 2
+    }
+  ],
+  "preflight": {
+    "fixture_hashes_matched": 37,
+    "legacy_passed_ids": [
+      9,
+      20,
+      134,
+      251,
+      293,
+      8609
+    ],
+    "legacy_blocked_ids": [
+      3,
+      33,
+      70,
+      71,
+      110,
+      138,
+      155,
+      181,
+      250,
+      256,
+      339,
+      374,
+      402,
+      412,
+      2067,
+      2653,
+      2659,
+      2726,
+      2732,
+      2785,
+      2947,
+      4052,
+      5714,
+      6006,
+      6954,
+      6990,
+      9557,
+      9889,
+      9933,
+      15313,
+      16496
+    ],
+    "legacy_estimator": "ceil(UTF-8 bytes / 2) + 800 output; ceiling 6400",
+    "tokenizer_library": "@huggingface/tokenizers@0.2.0",
+    "tokenizer_sources": {
+      "qwen": {
+        "model": "Qwen/Qwen3.8-27B",
+        "revision": "99b86b45e7124815a86483239f319884fdec3edd",
+        "tokenizer_json_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+        "tokenizer_config_sha256": "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27",
+        "content_tokens_range": [
+          2410,
+          3171
+        ],
+        "all_fit_with_allowance": true
+      },
+      "oss": {
+        "model": "openai/gpt-oss-20b",
+        "revision": "7db32be97f162e6927972a7401b64c202ef65dab",
+        "tokenizer_json_sha256": "0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3",
+        "tokenizer_config_sha256": "9279e942392b742d633c7adbb89ebe002c98399db8926a7af5125c726f404070",
+        "content_tokens_range": [
+          2335,
+          2873
+        ],
+        "all_fit_with_allowance": true
+      }
+    },
+    "tokenizer_estimate_overhead_allowance": 512,
+    "output_allowance": 800,
+    "combined_tpm_limit": 6400,
+    "offline_rows": [
+      {
+        "id": 9,
+        "source": "Facebook",
+        "legacy_reservation": 6158,
+        "qwen_input_tokens": 2410,
+        "oss_input_tokens": 2335
+      },
+      {
+        "id": 20,
+        "source": "Facebook",
+        "legacy_reservation": 6253,
+        "qwen_input_tokens": 2461,
+        "oss_input_tokens": 2381
+      },
+      {
+        "id": 70,
+        "source": "Khmer24",
+        "legacy_reservation": 6748,
+        "qwen_input_tokens": 2706,
+        "oss_input_tokens": 2607
+      },
+      {
+        "id": 110,
+        "source": "Facebook",
+        "legacy_reservation": 6577,
+        "qwen_input_tokens": 2714,
+        "oss_input_tokens": 2575
+      },
+      {
+        "id": 138,
+        "source": "Facebook",
+        "legacy_reservation": 6585,
+        "qwen_input_tokens": 2726,
+        "oss_input_tokens": 2586
+      },
+      {
+        "id": 250,
+        "source": "Facebook",
+        "legacy_reservation": 6553,
+        "qwen_input_tokens": 2698,
+        "oss_input_tokens": 2566
+      },
+      {
+        "id": 412,
+        "source": "Facebook",
+        "legacy_reservation": 6604,
+        "qwen_input_tokens": 2736,
+        "oss_input_tokens": 2594
+      },
+      {
+        "id": 2067,
+        "source": "Khmer24",
+        "legacy_reservation": 6800,
+        "qwen_input_tokens": 2729,
+        "oss_input_tokens": 2622
+      },
+      {
+        "id": 2653,
+        "source": "Khmer24",
+        "legacy_reservation": 7029,
+        "qwen_input_tokens": 2927,
+        "oss_input_tokens": 2742
+      },
+      {
+        "id": 2659,
+        "source": "Khmer24",
+        "legacy_reservation": 7242,
+        "qwen_input_tokens": 3107,
+        "oss_input_tokens": 2838
+      },
+      {
+        "id": 2726,
+        "source": "Khmer24",
+        "legacy_reservation": 6827,
+        "qwen_input_tokens": 2804,
+        "oss_input_tokens": 2632
+      },
+      {
+        "id": 2732,
+        "source": "Khmer24",
+        "legacy_reservation": 6636,
+        "qwen_input_tokens": 2606,
+        "oss_input_tokens": 2521
+      },
+      {
+        "id": 2785,
+        "source": "Khmer24",
+        "legacy_reservation": 6875,
+        "qwen_input_tokens": 2849,
+        "oss_input_tokens": 2671
+      },
+      {
+        "id": 5714,
+        "source": "Khmer24",
+        "legacy_reservation": 6949,
+        "qwen_input_tokens": 2872,
+        "oss_input_tokens": 2694
+      },
+      {
+        "id": 6006,
+        "source": "Khmer24",
+        "legacy_reservation": 6813,
+        "qwen_input_tokens": 2726,
+        "oss_input_tokens": 2626
+      },
+      {
+        "id": 6990,
+        "source": "Khmer24",
+        "legacy_reservation": 6578,
+        "qwen_input_tokens": 2617,
+        "oss_input_tokens": 2524
+      },
+      {
+        "id": 9889,
+        "source": "Khmer24",
+        "legacy_reservation": 6693,
+        "qwen_input_tokens": 2661,
+        "oss_input_tokens": 2561
+      },
+      {
+        "id": 3,
+        "source": "Facebook",
+        "legacy_reservation": 6431,
+        "qwen_input_tokens": 2584,
+        "oss_input_tokens": 2494
+      },
+      {
+        "id": 71,
+        "source": "Facebook",
+        "legacy_reservation": 7258,
+        "qwen_input_tokens": 3171,
+        "oss_input_tokens": 2873
+      },
+      {
+        "id": 134,
+        "source": "Facebook",
+        "legacy_reservation": 6269,
+        "qwen_input_tokens": 2502,
+        "oss_input_tokens": 2415
+      },
+      {
+        "id": 181,
+        "source": "Facebook",
+        "legacy_reservation": 7015,
+        "qwen_input_tokens": 3070,
+        "oss_input_tokens": 2788
+      },
+      {
+        "id": 251,
+        "source": "Facebook",
+        "legacy_reservation": 6329,
+        "qwen_input_tokens": 2555,
+        "oss_input_tokens": 2460
+      },
+      {
+        "id": 293,
+        "source": "Facebook",
+        "legacy_reservation": 6298,
+        "qwen_input_tokens": 2550,
+        "oss_input_tokens": 2452
+      },
+      {
+        "id": 339,
+        "source": "Facebook",
+        "legacy_reservation": 6553,
+        "qwen_input_tokens": 2699,
+        "oss_input_tokens": 2561
+      },
+      {
+        "id": 402,
+        "source": "Facebook",
+        "legacy_reservation": 6730,
+        "qwen_input_tokens": 2873,
+        "oss_input_tokens": 2643
+      },
+      {
+        "id": 4052,
+        "source": "Facebook",
+        "legacy_reservation": 6413,
+        "qwen_input_tokens": 2584,
+        "oss_input_tokens": 2488
+      },
+      {
+        "id": 8609,
+        "source": "Facebook",
+        "legacy_reservation": 6279,
+        "qwen_input_tokens": 2505,
+        "oss_input_tokens": 2418
+      },
+      {
+        "id": 33,
+        "source": "Khmer24",
+        "legacy_reservation": 6764,
+        "qwen_input_tokens": 2669,
+        "oss_input_tokens": 2578
+      },
+      {
+        "id": 155,
+        "source": "Khmer24",
+        "legacy_reservation": 6981,
+        "qwen_input_tokens": 2850,
+        "oss_input_tokens": 2679
+      },
+      {
+        "id": 256,
+        "source": "Khmer24",
+        "legacy_reservation": 6900,
+        "qwen_input_tokens": 2872,
+        "oss_input_tokens": 2746
+      },
+      {
+        "id": 374,
+        "source": "Khmer24",
+        "legacy_reservation": 6735,
+        "qwen_input_tokens": 2688,
+        "oss_input_tokens": 2595
+      },
+      {
+        "id": 2947,
+        "source": "Khmer24",
+        "legacy_reservation": 7021,
+        "qwen_input_tokens": 2945,
+        "oss_input_tokens": 2742
+      },
+      {
+        "id": 6954,
+        "source": "Khmer24",
+        "legacy_reservation": 6632,
+        "qwen_input_tokens": 2642,
+        "oss_input_tokens": 2549
+      },
+      {
+        "id": 9557,
+        "source": "Khmer24",
+        "legacy_reservation": 6561,
+        "qwen_input_tokens": 2600,
+        "oss_input_tokens": 2505
+      },
+      {
+        "id": 9933,
+        "source": "Khmer24",
+        "legacy_reservation": 6654,
+        "qwen_input_tokens": 2665,
+        "oss_input_tokens": 2568
+      },
+      {
+        "id": 15313,
+        "source": "Khmer24",
+        "legacy_reservation": 6696,
+        "qwen_input_tokens": 2682,
+        "oss_input_tokens": 2585
+      },
+      {
+        "id": 16496,
+        "source": "Khmer24",
+        "legacy_reservation": 6702,
+        "qwen_input_tokens": 2686,
+        "oss_input_tokens": 2589
+      }
+    ]
+  },
+  "ledger": {
+    "google_including_one_production_recovery": 74,
+    "groq": 18,
+    "total": 92,
+    "groq_production_enabled": false
+  },
+  "limitations": [
+    "Only the six short Facebook listings admitted by the existing byte estimator were sent to Groq; 31 including all 21 Khmer24 records remain untested on Groq.",
+    "GPT-OSS defaults each returned HTTP 400 on ID 9; isolated benchmark retry with reasoning_effort=low and include_reasoning=false succeeded on both. 20B low then returned provider JSON validation HTTP 400 at ID 251 and stopped; IDs 293 and 8609 were not attempted on 20B.",
+    "Offline tokenizer counts exclude provider chat wrappers; observed overhead was 17 Qwen / 102 GPT-OSS on captured valid responses. The 512 token allowance and 20% quota headroom fit all 37 offline, but no corrected reservation logic has been deployed or used for live requests.",
+    "Comparisons are small and success-conditioned, gold labels cover price/room counts only. No production Groq enablement, paid calls, listing writes or deployment in this benchmark."
+  ]
+}

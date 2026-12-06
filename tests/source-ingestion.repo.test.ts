@@ -17,7 +17,7 @@ describe('SourceIngestionRepository', () => {
   it('applies the full migration set idempotently without touching legacy properties', () => {
     runMigrations(db);
     const versions = db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number };
-    expect(versions.version).toBe(59);
+    expect(versions.version).toBe(66);
     const legacy = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='properties'").get();
     expect(legacy).toBeDefined();
     const canonical = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='canonical_listings'").get();
@@ -94,6 +94,85 @@ describe('SourceIngestionRepository', () => {
     });
     expect(db.prepare('SELECT COUNT(*) AS n FROM source_item_versions WHERE source_item_id=?').get(first.id))
       .toEqual({ n: 1 });
+  });
+
+  it.each([
+    ['padded valid seller address', { source_location: '  BKK1  ', source_location_origin: 'khmer24_json_ld_seller_address' }, { source_location: 'BKK1', source_location_origin: 'khmer24_json_ld_seller_address' }],
+    ['blank address', { source_location: '  ', source_location_origin: 'khmer24_json_ld_seller_address' }, {}],
+    ['unlabelled address', { source_location: 'BKK1' }, {}],
+    ['missing address', { source_location_origin: 'khmer24_json_ld_seller_address' }, {}],
+    ['malformed address', { source_location: { city: 'BKK1' }, source_location_origin: 'khmer24_json_ld_seller_address' }, {}],
+    ['unknown origin', { source_location: 'BKK1', source_location_origin: 'property_address' }, {}],
+  ])('validates %s in new Khmer24 items and immutable versions', (_label, metadata, expected) => {
+    const sourceId = repo.upsertSource({ sourceType: 'KHMER24', externalSourceId: 'siem-reap', name: 'Khmer24' });
+    const sourceTitle = 'House for rent in Siem Reap';
+    const rawPayload = { listing: { source_title: sourceTitle, ...metadata }, listingExtraction: { title_en: 'Rental' } };
+    const item = { sourceType: 'KHMER24' as const, externalId: 'first-seller-address', rawPayload, contentHash: 'v1' };
+    const id = repo.upsertSourceItem(sourceId, item);
+    repo.upsertSourceItem(sourceId, { ...item, contentHash: 'v2' });
+    const current = db.prepare('SELECT raw_payload_json FROM source_items WHERE id=?').get(id) as { raw_payload_json: string };
+    const versions = db.prepare('SELECT raw_payload_json FROM source_item_versions WHERE source_item_id=? ORDER BY id').all(id) as Array<{ raw_payload_json: string }>;
+    expect(versions).toHaveLength(2);
+    for (const row of [current, ...versions]) {
+      expect(JSON.parse(row.raw_payload_json)).toEqual({ listing: { source_title: sourceTitle, ...expected }, listingExtraction: { title_en: 'Rental' } });
+    }
+  });
+
+  it('retains separately labelled Khmer24 seller address on unchanged rediscovery and retry', () => {
+    const sourceId = repo.upsertSource({ sourceType: 'KHMER24', externalSourceId: 'siem-reap', name: 'Khmer24' });
+    const original = {
+      sourceType: 'KHMER24' as const, externalId: 'seller-address', contentHash: 'same-text',
+      classification: 'UNCLASSIFIED' as const,
+      rawPayload: { listing: { source_title: 'House for rent in Siem Reap' }, listingExtraction: { title_en: 'Original' } },
+    };
+    const first = repo.upsertSourceItemDetailed(sourceId, original, '2026-11-20T00:00:00Z');
+    const origin = 'khmer24_json_ld_seller_address';
+    const observed = (address: string, at: string) => repo.upsertSourceItemDetailed(sourceId, {
+      ...original, rawPayload: { listing: { source_location: address, source_location_origin: origin }, listingExtraction: { sangkat: address } },
+    }, at);
+    const read = () => JSON.parse((db.prepare('SELECT raw_payload_json FROM source_items WHERE id=?').get(first.id) as { raw_payload_json: string }).raw_payload_json);
+    observed('BKK1', '2026-11-22T00:00:00Z');
+    expect(read()).toEqual({ listing: { source_title: 'House for rent in Siem Reap', source_location: 'BKK1', source_location_origin: origin }, listingExtraction: { title_en: 'Original' } });
+    observed('Chreav', '2026-11-21T00:00:00Z');
+    observed('   ', '2026-11-23T00:00:00Z');
+    expect(read().listing.source_location).toBe('BKK1');
+    repo.upsertSourceItemDetailed(sourceId, { ...original, classification: 'HOUSING_SUPPLY',
+      rawPayload: { listing: { source_title: 'House for rent in Siem Reap', source_location_origin: origin }, listingExtraction: { title_en: 'Classified rental' } },
+    }, '2026-11-24T00:00:00Z');
+    expect(read()).toEqual({ listing: { source_title: 'House for rent in Siem Reap', source_location: 'BKK1', source_location_origin: origin }, listingExtraction: { title_en: 'Classified rental' } });
+    const versions = db.prepare('SELECT raw_payload_json FROM source_item_versions WHERE source_item_id=?').all(first.id) as Array<{ raw_payload_json: string }>;
+    expect(versions.map((version) => JSON.parse(version.raw_payload_json))).toEqual([original.rawPayload]);
+  });
+
+  it('recovers genuine acquisition on an unchanged pending Khmer24 item and fences its previous input', () => {
+    const sourceId = repo.upsertSource({ sourceType: 'KHMER24', externalSourceId: 'siem-reap', name: 'Khmer24' });
+    const body = 'Apartment for rent in Siem Reap. $350/month.';
+    const item = { sourceType: 'KHMER24' as const, externalId: 'recover-acquisition',
+      classification: 'UNCLASSIFIED' as const, contentHash: 'same-body', rawText: body };
+    const historical = { sourceType: 'KHMER24', sourceId: 'siem-reap', listing: {
+      title: 'Generated title', description: body, raw_text: body, listing_facts_json: '{"bedrooms":4}',
+    }, listingExtraction: { bedrooms: 4 } };
+    const fresh = { sourceType: 'KHMER24', sourceId: 'siem-reap', listing: {
+      title: 'Original apartment', source_title: 'Original apartment', raw_text: body,
+      source_text_origin: 'khmer24_json_ld_product',
+    }, listingExtraction: {} };
+    const first = repo.upsertSourceItemDetailed(sourceId, { ...item, rawPayload: historical }, '2026-11-20T00:00:00Z');
+    const read = () => db.prepare('SELECT raw_payload_json,retry_input_revision FROM source_items WHERE id=?').get(first.id);
+    const before = read();
+    expect(repo.upsertSourceItemDetailed(sourceId, { ...item, rawPayload: fresh }, '2026-11-19T00:00:00Z').unchanged).toBe(true);
+    expect(repo.upsertSourceItemDetailed(sourceId, { ...item, rawPayload: fresh }, '2026-11-21T00:00:00Z', undefined, false, true)).toBeDefined();
+    // A retry is not a new acquisition, even when it supplies a valid origin label.
+    expect(JSON.parse(String(read()?.raw_payload_json)).listing.source_text_origin).toBeUndefined();
+    const recovered = repo.upsertSourceItemDetailed(sourceId, { ...item, rawPayload: fresh }, '2026-11-22T00:00:00Z');
+    expect(recovered).toMatchObject({ updated: true, unchanged: false, newVersion: false });
+    expect(JSON.parse(String(read()?.raw_payload_json))).toEqual(fresh);
+    expect(Number(read()?.retry_input_revision)).toBeGreaterThan(Number(before?.retry_input_revision));
+    const accepted = read();
+    expect(repo.upsertSourceItemDetailed(sourceId, { ...item, rawPayload: fresh }, '2026-11-23T00:00:00Z').unchanged).toBe(true);
+    expect(repo.upsertSourceItemDetailed(sourceId, { ...item, rawPayload: historical }, '2026-11-24T00:00:00Z').unchanged).toBe(true);
+    expect(read()).toEqual(accepted);
+    expect(db.prepare('SELECT raw_payload_json FROM source_item_versions WHERE source_item_id=?').all(first.id))
+      .toEqual([{ raw_payload_json: JSON.stringify(historical) }]);
   });
 
   it('rolls back all writes in a failed repository transaction', () => {

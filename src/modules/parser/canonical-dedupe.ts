@@ -1,13 +1,14 @@
 import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { computeHammingDistance } from './phash';
-import { ListingCandidateBuilder, type ListingCandidate, type ListingCandidatePhoto } from './listing-candidates';
+import { ListingCandidateBuilder, candidateForMatching, type ListingCandidate, type ListingCandidatePhoto } from './listing-candidates';
 import { SourceIngestionRepository } from '../../database/repositories/source-ingestion.repo';
 import { CanonicalReviewAlertsRepository } from '../../database/repositories/canonical-review-alerts.repo';
 import { sourceListingFacts, validRoomCount } from './source-listing-facts';
 import { env } from '../../config/env';
 import { reviewDefaultPending } from './canonical-moderation-policy';
 import { factualListingFallback } from './listing-editorial';
+import { persistedSourceEvidence } from './khmer24-source-text';
 
 export const CANONICAL_DEDUPE_VERSION = 'canonical-dedupe-v1';
 
@@ -248,6 +249,8 @@ function samePrice(a: number | null, b: number | null, tolerance: number): boole
 }
 
 function scorePair(a: ListingCandidate, b: ListingCandidate, retrievedBy: Set<string>, imageStats: { matches: Evidence['matchedPhotos']; comparisons: number; overlap: number }): Evidence {
+  a = candidateForMatching(a);
+  b = candidateForMatching(b);
   const shared = sharedIdentifiers(a, b);
   const codes = shared.filter((entry) => entry.startsWith('PROPERTY_CODE:') || entry.startsWith('AGENCY_CODE:'));
   const maps = shared.filter((entry) => entry.startsWith('MAPS_URL:') || entry.startsWith('MAPS_PLACE_ID:'));
@@ -340,6 +343,8 @@ function candidatePriceBucket(candidate: ListingCandidate): string | null {
 }
 
 function directRetrievalSignals(a: ListingCandidate, b: ListingCandidate): string[] {
+  a = candidateForMatching(a);
+  b = candidateForMatching(b);
   const signals = new Set<string>();
   for (const identifier of sharedIdentifiers(a, b)) signals.add(`identifier:${identifier}`);
   const cityA=norm(fact(a,'city'));const cityB=norm(fact(b,'city'));
@@ -364,7 +369,7 @@ function getFactsForSourceItem(db: DatabaseSync, id: number): Record<string, unk
   if (!row) return {};
   let payload: Record<string, unknown> = {};
   try { payload = object(JSON.parse(row.raw_payload_json)); } catch { /* ignore malformed raw data */ }
-  return sourceListingFacts(payload, row.raw_text);
+  return sourceListingFacts(payload, persistedSourceEvidence(row.source_type, payload, row.raw_text).body);
 }
 
 function observedTimestamps(db: DatabaseSync, id: number): { firstSeenAt: string; lastSeenAt: string } {
@@ -855,15 +860,17 @@ export class CanonicalShadowService {
       if(!listingIds.length){out.needsGlobalMatch++;continue;}
       const listingId=listingIds[0]!;const existing=bindings.find((row)=>row.source_item_id===sourceItemId);const listing=bindings[0]!;
       const facts=getFactsForSourceItem(this.db,sourceItemId);
+      const matchingCandidate=candidateForMatching(candidate);
+      const matchingFacts=candidate.matchingEvidence?.facts??facts;
       const asText=(value:unknown)=>typeof value==='string'?value.trim():'';
-      const newArea=norm(fact(candidate,'sangkat','explicit_location','location'));
+      const newArea=norm(fact(matchingCandidate,'sangkat','explicit_location','location'));
       const oldArea=norm(listing.sangkat);
-      const newBeds=num(facts.bedrooms)??num(fact(candidate,'bedrooms'));
+      const newBeds=num(matchingFacts.bedrooms)??num(fact(matchingCandidate,'bedrooms'));
       const oldFacts=objectJson(listing.listing_facts_json);
       const oldBeds=listing.bedrooms;
-      const newType=norm(facts.property_type??facts.category??candidate.category);
+      const newType=norm(matchingFacts.property_type??matchingFacts.category??matchingCandidate.category);
       const oldType=norm(listing.property_type??listing.category);
-      const newCode=asText(facts.property_code??facts.unit_identifier);
+      const newCode=asText(matchingFacts.property_code??matchingFacts.unit_identifier);
       const oldCode=asText(oldFacts.property_code??oldFacts.unit_identifier);
       const areaConflict=Boolean(oldArea&&newArea&&oldArea!==newArea&&!oldArea.includes(newArea)&&!newArea.includes(oldArea));
       const bedsConflict=oldBeds!==null&&newBeds!==null&&Math.abs(oldBeds-newBeds)>=2;
@@ -918,11 +925,30 @@ export class CanonicalShadowService {
         const primaryBeds=validRoomCount(primaryFacts.bedrooms)??validRoomCount(listing.bedrooms);
         const primaryBaths=validRoomCount(primaryFacts.bathrooms)??validRoomCount(listing.bathrooms);
         const mergedFacts={...primaryFacts,bedrooms:primaryBeds,bathrooms:primaryBaths};
+        const primaryAmenities=primaryFacts.discovered_amenities??primaryFacts.amenities;
+        const primaryType=asText(primaryFacts.property_type)||null;
+        const primaryCategory=asText(primaryFacts.category)||null;
+        const cityValue=norm(primaryFacts.city);
+        const primaryCity=cityValue.includes('siem reap')?'siem_reap':cityValue.includes('phnom penh')?'phnom_penh':null;
+        const primarySangkat=asText(primaryFacts.sangkat)||asText(primaryFacts.location)||null;
+        const primaryLocation=asText(primaryFacts.explicit_location)||null;
         this.db.prepare(`UPDATE canonical_listings SET price=COALESCE(?,price),currency=COALESCE(?,currency),
-          title=COALESCE(?,title),description=COALESCE(?,description),bedrooms=?,bathrooms=?,listing_facts_json=?,last_seen_at=MAX(last_seen_at,?),
+          title=COALESCE(?,title),description=COALESCE(?,description),property_type=?,category=?,city=?,sangkat=?,explicit_location=?,
+          bedrooms=?,bathrooms=?,amenities=COALESCE(?,amenities),listing_facts_json=?,last_seen_at=MAX(last_seen_at,?),
           updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`)
           .run(primaryPriceCents,primaryCurrency,asText(primaryFacts.title_en)||null,asText(primaryFacts.description_en)||null,
-            primaryBeds,primaryBaths,JSON.stringify(mergedFacts),source.last_seen_at,listingId);
+            primaryType,primaryCategory,primaryCity,primarySangkat,primaryLocation,
+            primaryBeds,primaryBaths,Array.isArray(primaryAmenities)?JSON.stringify(primaryAmenities):null,
+            JSON.stringify(mergedFacts),source.last_seen_at,listingId);
+        // A property shared by other current occurrences has independent evidence.
+        // Refresh its fallback projection only when the primary is its sole source.
+        if(listing.property_id!==null)this.db.prepare(`UPDATE canonical_properties
+          SET city=?,sangkat=?,canonical_address=?,explicit_location=?,property_type=?
+          WHERE id=? AND NOT EXISTS (
+            SELECT 1 FROM canonical_listings other JOIN canonical_listing_source_occurrences o ON o.listing_id=other.id
+            WHERE other.property_id=canonical_properties.id AND o.is_current=1 AND o.id<>?
+          )`).run(primaryCity,primarySangkat,primaryLocation||asText(primaryFacts.location)||null,primaryLocation,
+            primaryType,listing.property_id,primary.id);
       }else this.db.prepare(`UPDATE canonical_listings SET last_seen_at=MAX(last_seen_at,?),updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`).run(source.last_seen_at,listingId);
       if(listing.property_id!==null)this.db.prepare(`UPDATE canonical_properties SET
         last_observed_at=MAX(COALESCE(last_observed_at,''),?),
@@ -1016,12 +1042,13 @@ export class CanonicalShadowService {
     const bucket = new Map<string,{fb:ListingCandidate[];k24:ListingCandidate[]}>();
     const put = (key:string,candidate:ListingCandidate) => { const entry=bucket.get(key)??{fb:[],k24:[]};entry[candidate.sourceType==='FACEBOOK_GROUP'?'fb':'k24'].push(candidate);bucket.set(key,entry); };
     const index = (candidate:ListingCandidate) => {
-      for (const identifier of candidate.identifiers) put(`identifier:${identifier.type}:${identifier.value.toLowerCase()}`,candidate);
-      const city=norm(fact(candidate,'city')); const area=norm(fact(candidate,'sangkat','explicit_location','location'));
-      const type=norm(fact(candidate,'property_type','category')); const beds=num(fact(candidate,'bedrooms'));
+      const matchingCandidate=candidateForMatching(candidate);
+      for (const identifier of matchingCandidate.identifiers) put(`identifier:${identifier.type}:${identifier.value.toLowerCase()}`,candidate);
+      const city=norm(fact(matchingCandidate,'city')); const area=norm(fact(matchingCandidate,'sangkat','explicit_location','location'));
+      const type=norm(fact(matchingCandidate,'property_type','category')); const beds=num(fact(matchingCandidate,'bedrooms'));
       if(city&&area)put(`location:${city}:${area}`,candidate);
       if(city&&area&&type&&beds!==null)put(`structured:${city}:${area}:${type}:${beds}`,candidate);
-      const priceBucket=candidatePriceBucket(candidate); if(city&&area&&priceBucket)put(`price:${city}:${area}:${type}:${priceBucket}`,candidate);
+      const priceBucket=candidatePriceBucket(matchingCandidate); if(city&&area&&priceBucket)put(`price:${city}:${area}:${type}:${priceBucket}`,candidate);
       for(const token of candidateTokens(candidate))put(`token:${token}`,candidate);
       for(const photo of candidate.photoAssets) if(photo.perceptualHash&&/^[01]{64}$/.test(photo.perceptualHash))for(let band=0;band<8;band++)put(`phash:${band}:${photo.perceptualHash.slice(band*8,band*8+8)}`,candidate);
     };
@@ -1060,12 +1087,13 @@ export class CanonicalShadowService {
       // Only a strong property-identity conflict justifies a different listing.
       if(binding.is_current)return binding.canonical_key??group.key;
       const previous=objectJson(binding.listing_facts_json);
-      const oldArea=norm(binding.sangkat);const newArea=norm(fact(candidate,'sangkat','explicit_location','location'));
-      const oldBeds=binding.bedrooms;const newBeds=num(fact(candidate,'bedrooms'));
+      const matchingCandidate=candidateForMatching(candidate);
+      const oldArea=norm(binding.sangkat);const newArea=norm(fact(matchingCandidate,'sangkat','explicit_location','location'));
+      const oldBeds=binding.bedrooms;const newBeds=num(fact(matchingCandidate,'bedrooms'));
       const oldType=norm(binding.property_type??binding.category);
-      const newType=norm(fact(candidate,'property_type','category'));
+      const newType=norm(fact(matchingCandidate,'property_type','category'));
       const oldCode=norm(previous.property_code??previous.unit_identifier);
-      const newCode=norm(fact(candidate,'property_code','unit_identifier'));
+      const newCode=norm(fact(matchingCandidate,'property_code','unit_identifier'));
       const areaConflict=Boolean(oldArea&&newArea&&oldArea!==newArea&&!oldArea.includes(newArea)&&!newArea.includes(oldArea));
       const bedsConflict=oldBeds!==null&&newBeds!==null&&Math.abs(oldBeds-newBeds)>=2;
       const typeConflict=Boolean(oldType&&newType&&oldType!==newType);
@@ -1149,21 +1177,24 @@ export class CanonicalShadowService {
         const memberIds=group.candidates.flatMap((candidate)=>candidate.sourceItemIds);
         // The most complete repost helps matching, but only the earliest published
         // source is authoritative for the public price, title and listing facts.
-        const original=this.db.prepare(`SELECT id,raw_text,content_hash FROM source_items WHERE id IN (${memberIds.map(()=>'?').join(',')})
+        const original=this.db.prepare(`SELECT id,source_type,raw_text,raw_payload_json,content_hash FROM source_items WHERE id IN (${memberIds.map(()=>'?').join(',')})
           ORDER BY julianday(published_at) IS NULL,julianday(published_at),julianday(first_seen_at),id LIMIT 1`)
-          .get(...memberIds) as {id:number;raw_text:string|null;content_hash:string|null};
+          .get(...memberIds) as {id:number;source_type:string;raw_text:string|null;raw_payload_json:string;content_hash:string|null};
+        let originalPayload: Record<string, unknown> = {};
+        try { originalPayload = object(JSON.parse(original.raw_payload_json)); } catch { /* ignore malformed raw data */ }
+        const originalEvidence = persistedSourceEvidence(original.source_type, originalPayload, original.raw_text);
         const originalFacts=getFactsForSourceItem(this.db,original.id);
         const originalPrice=num(originalFacts.price);
         const originalCurrency=originalFacts.currency==='USD'||originalFacts.currency==='KHR'?originalFacts.currency:null;
         const best:ListingCandidate=original.id===representative.representativeSourceItemId?representative:{
           ...representative,representativeSourceItemId:original.id,facts:originalFacts,
           price:originalPrice===null?null:originalCurrency==='KHR'?originalPrice/4000:originalPrice,
-          currency:originalCurrency,normalizedText:original.raw_text||'',contentHash:original.content_hash,
+          currency:originalCurrency,normalizedText:originalEvidence.body||'',contentHash:originalEvidence.useIndexedHash ? original.content_hash : null,
         };
         const timestamps=group.candidates.flatMap((candidate)=>candidate.sourceItemIds.map((id)=>observedTimestamps(this.db,id)));
         const first=[...timestamps.map((x)=>x.firstSeenAt)].sort()[0]??best.firstSeenAt;const last=[...timestamps.map((x)=>x.lastSeenAt)].sort().at(-1)??best.lastSeenAt;
         const cityValue=norm(fact(best,'city'));const city=cityValue.includes('siem reap')||cityValue.includes('siem_reap')?'siem_reap':cityValue.includes('phnom penh')||cityValue.includes('phnom_penh')?'phnom_penh':null;
-        const contentHash=best.contentHash;
+        const contentHash=original.content_hash;
         const matched=decisions.filter((entry)=>group.candidates.some((c)=>c.candidateId===entry.a.candidateId)&&group.candidates.some((c)=>c.candidateId===entry.b.candidateId));
         const confidence=matched.length?Math.max(...matched.map((entry)=>entry.listingScore)):null;
         const facts=best.facts;
@@ -1172,7 +1203,7 @@ export class CanonicalShadowService {
           .all(this.algorithmVersion,...memberIds) as Array<{listing_id:number}>;
         if(bound.length===1)this.db.prepare('UPDATE canonical_listings SET canonical_key=? WHERE id=?').run(group.key,bound[0]!.listing_id);
         upsertListing.run(propertyId(group.propertyKey),crypto.randomBytes(16).toString('hex').replace(/^/,'lst_'),best.price?Math.round(best.price*100):null,best.currency,text(fact(best,'title_en'))||best.normalizedText.slice(0,220)||`Listing ${best.representativeSourceItemId}`,
-          text(fact(best,'description_en'))||factualListingFallback({ sourceText: original.raw_text ?? best.normalizedText,
+          text(fact(best,'description_en'))||factualListingFallback({ sourceText: originalEvidence.body ?? best.normalizedText,
             propertyType: text(fact(best,'property_type')), category: text(fact(best,'category')),
             bedrooms: num(fact(best,'bedrooms')), bathrooms: num(fact(best,'bathrooms')),
           }),sqlValue(fact(best,'property_type')),sqlValue(fact(best,'category'))||null,num(fact(best,'bedrooms')),num(fact(best,'bathrooms')),

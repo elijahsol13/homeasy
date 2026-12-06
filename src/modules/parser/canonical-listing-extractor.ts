@@ -1,4 +1,5 @@
-import { createAiRouter, validateCompleteBatchItems } from '../ai';
+import { AiUnavailableError, createAiRouter, validateCompleteBatchItems } from '../ai';
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
   LISTING_CATEGORIES, LISTING_PROPERTY_TYPES, LISTING_EXTRACTION_PROMPT, LISTING_AMENITY_IDS,
@@ -14,6 +15,22 @@ const nullableText = z.string().max(1200).nullable();
 const textList = z.array(z.string().min(1).max(250)).max(25);
 const nonnegativeInt = z.number().int().min(0).max(100).nullable();
 const amenityIdSet = new Set(LISTING_AMENITY_IDS);
+
+export interface ListingExtractionAttempt {
+  stage: 'SUPPLY_EXTRACTION';
+  provider: string;
+  model: string;
+  callId: string;
+  attemptIndex: number;
+  fallbackDepth: number;
+  promptVersion: string;
+  success: boolean;
+  errorCode?: string;
+  latencyMs: number;
+}
+
+export type ListingExtractionObserver = (id: string | number, attempt: ListingExtractionAttempt) => void;
+export type ListingRetryObserver = (id: string | number, retryAt: number) => void;
 
 /** Required JSON keys, nullable when unknown. Fail closed on invalid typed facts. */
 export const CANONICAL_FACTS_RESPONSE_SCHEMA = z.object({
@@ -97,8 +114,12 @@ export async function extractCanonicalListingsBatch(
     platformMetadata?: Record<string, string | number | boolean | null>;
   }>,
   sourceNotes?: string,
+  onAttempt?: ListingExtractionObserver,
+  onRetry?: ListingRetryObserver,
 ): Promise<Map<string | number, ListingExtraction>> {
   const results = new Map<string | number, ListingExtraction>();
+  const systemPrompt = sourceNotes ? `${LISTING_EXTRACTION_PROMPT}\n\nSOURCE-SPECIFIC NOTES:\n${sourceNotes}` : LISTING_EXTRACTION_PROMPT;
+  const promptVersion = createHash('sha256').update(systemPrompt).digest('hex');
   for (let offset = 0; offset < items.length; offset += MAX_BATCH_ITEMS) {
     const chunk = items.slice(offset, offset + MAX_BATCH_ITEMS);
     const ids = chunk.map((item) => String(item.id));
@@ -110,12 +131,22 @@ export async function extractCanonicalListingsBatch(
 
     try {
       const { data } = await router.generateJson<{ items: Array<{ id: string; result?: unknown }> }>({
-        systemPrompt: sourceNotes ? `${LISTING_EXTRACTION_PROMPT}\n\nSOURCE-SPECIFIC NOTES:\n${sourceNotes}` : LISTING_EXTRACTION_PROMPT,
+        systemPrompt,
         userPrompt: JSON.stringify(chunk.map((item) => ({
           id: String(item.id), text: item.text,
           ...(item.platformMetadata ? { platform_metadata: item.platformMetadata } : {}),
         }))),
         validate: (response) => validateCanonicalListingBatch(response, sourceTextById, platformMetaById),
+        onAttempt: onAttempt ? (metric) => {
+          const status = /\b(?:HTTP\s+)?([45]\d{2})\b/.exec(metric.failureReason ?? '')?.[1];
+          const errorCode = !metric.success ? (status ? `HTTP_${status}` : 'PROVIDER_FAILED')
+            : !metric.schemaValid ? 'SCHEMA_VALIDATION_FAILED' : undefined;
+          for (const item of chunk) onAttempt(item.id, {
+            stage: 'SUPPLY_EXTRACTION', provider: metric.provider, model: metric.model,
+            callId: metric.callId, attemptIndex: metric.attemptIndex, fallbackDepth: metric.fallbackDepth,
+            promptVersion, success: metric.success && metric.schemaValid, errorCode, latencyMs: metric.latencyMs,
+          });
+        } : undefined,
       });
       for (const entry of data.items) {
         const original = byId.get(entry.id)!;
@@ -123,6 +154,9 @@ export async function extractCanonicalListingsBatch(
         if (facts) results.set(original.id, facts);
       }
     } catch (error) {
+      if (error instanceof AiUnavailableError) {
+        for (const item of chunk) onRetry?.(item.id, error.retryAt);
+      }
       console.warn(`[CanonicalExtractor] Batch failed (${ids.join(', ')}): ${error instanceof Error ? error.message : String(error)}`);
     }
   }

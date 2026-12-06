@@ -367,7 +367,8 @@ export class RepostClusteringService {
         for(const id of affectedClusterIds){deleteMembers.run(id);}
         const claimed=new Set<number>();
         for(const cluster of clusters){
-          const oldIds=[...new Set(cluster.members.map((member)=>oldByMember.get(member.id)).filter((id):id is number=>id!==undefined&&affectedClusterIds.has(id)))].sort((a,b)=>a-b);
+          const oldIds=[...new Set(cluster.members.map((member)=>oldByMember.get(member.id)).filter((id):id is number=>
+            id!==undefined&&affectedClusterIds.has(id)&&oldClusters.get(id)?.entityType===cluster.entityType))].sort((a,b)=>a-b);
           let clusterId:number;let key=cluster.key;
           const preserved=oldIds.map((id)=>({id,old:oldClusters.get(id)!})).find(({id,old})=>!claimed.has(id)&&old.representative!==null&&cluster.members.some((member)=>member.id===old.representative));
           const reusable=preserved??oldIds.map((id)=>({id,old:oldClusters.get(id)!})).find(({id})=>!claimed.has(id));

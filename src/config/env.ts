@@ -31,6 +31,10 @@ const EnvSchema = z.object({
   CANONICAL_ALERTS_ENABLED: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
   /** Opt-in admin notifications for newly ingested canonical pending listings. */
   ADMIN_REVIEW_ALERTS_ENABLED: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+  /** Explicit opt-in and one private Telegram recipient for the weekly report. */
+  WEEKLY_SOURCE_REPORT_ENABLED: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+  WEEKLY_SOURCE_REPORT_RECIPIENT_ID: z.string().regex(/^[1-9][0-9]*$/)
+    .transform(Number).pipe(z.number().int().positive().safe()).optional(),
   LISTING_READ_SHADOW: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
   /** Comma-separated Telegram IDs served canonical reads while global path remains legacy. */
   CANONICAL_READ_CANARY_TELEGRAM_IDS: z.string().default('').transform((value) =>
@@ -58,8 +62,11 @@ const EnvSchema = z.object({
   /** Manual Mac Khmer24 batches are enriched and imported on the VPS. */
   K24_INGEST_TOKEN: z.string().min(32).optional(),
   K24_INGEST_URL: z.string().url().optional(),
+  /** Mac-only scheduled Khmer24 collection, disabled until operational acceptance. */
+  K24_SCHEDULE_ENABLED: z.enum(['true', 'false']).default('false').transform(value => value === 'true'),
   HOMEASY_DEPLOYMENT_ROLE: z.enum(['vps']).optional(),
   GROQ_API_KEY: z.string().optional(),
+  AI_GROQ_FREE_TIER_CONFIRMED: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
   CLOUDFLARE_API_KEY: z.string().optional(),
   CLOUDFLARE_ACCOUNT_ID: z.string().optional(),
   CLOUDFLARE_ACC_ID: z.string().optional(),
@@ -100,6 +107,10 @@ function parseEnvironment(): z.infer<typeof EnvSchema> {
   if (!result.data.BOT_TOKEN) {
     console.error('❌ Invalid environment variables:');
     console.error(JSON.stringify({ BOT_TOKEN: { _errors: ['BOT_TOKEN is required'] } }, null, 2));
+    process.exit(1);
+  }
+  if (result.data.WEEKLY_SOURCE_REPORT_ENABLED && !result.data.WEEKLY_SOURCE_REPORT_RECIPIENT_ID) {
+    console.error('WEEKLY_SOURCE_REPORT_RECIPIENT_ID is required when weekly reports are enabled');
     process.exit(1);
   }
   return result.data;

@@ -249,6 +249,34 @@ describe('CanonicalListingRepository', () => {
     repository.forEachMapProperty({city:'siem_reap',type:'rent'},check);
   });
 
+  it('retains an original labelled legacy Facebook Maps shortlink without inventing a property pin', () => {
+    const shortlink = 'https://maps.app.goo.gl/examplePin';
+    const update = db.prepare("UPDATE source_items SET source_type='FACEBOOK_GROUP',raw_text=?,raw_payload_json=? WHERE id=1");
+    update.run(`Location: ${shortlink}`, JSON.stringify({listing:{}}));
+    const check = (card: NonNullable<ReturnType<typeof repository.getPropertyById>>) => {
+      expect(card).toMatchObject({maps_url:shortlink,latitude:null,longitude:null,coordinate_precision:'district'});
+    };
+    check(repository.searchProperties({city:'siem_reap',type:'rent'}).items[0]!);
+    check(repository.getPropertyById(1)!);
+    repository.forEachMapProperty({city:'siem_reap',type:'rent'},check);
+
+    const unverifiedQuery = `${shortlink}?query=13.364321,103.854321`;
+    update.run(`Location: ${unverifiedQuery}`, JSON.stringify({listing:{}}));
+    expect(repository.getPropertyById(1)).toMatchObject({maps_url:unverifiedQuery,latitude:null,longitude:null,coordinate_precision:'district'});
+
+    for (const text of [
+      `5 min to Pub Street: ${shortlink}`,
+      'Location: https://user:secret@maps.app.goo.gl/examplePin',
+      'Location: http://maps.app.goo.gl/examplePin',
+      'Location: https://www.google.com/maps/@13.364321,103.854321,15z',
+    ]) {
+      update.run(text, JSON.stringify({listing:{}}));
+      expect(repository.getPropertyById(1)).toMatchObject({maps_url:null,latitude:null,longitude:null});
+    }
+    update.run(`Location: ${shortlink}`, JSON.stringify({listing:{source_map_url:'https://maps.app.goo.gl/different'}}));
+    expect(repository.getPropertyById(1)).toMatchObject({maps_url:null,latitude:null,longitude:null});
+  });
+
   it('preserves source-verified Khmer24 GPS when AI facts omit coordinates', () => {
     db.prepare('UPDATE source_items SET raw_payload_json=? WHERE id=1').run(JSON.stringify({
       listing:{latitude:13.352345,longitude:103.852345},

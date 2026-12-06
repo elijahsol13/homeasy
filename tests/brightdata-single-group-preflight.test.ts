@@ -61,6 +61,7 @@ describe('Bright Data single-group shadow preflight', () => {
     const body = buildGroupRequest(getGroupsToTest()[0], '2026-10-17', '2026-10-18', 50);
     expect(body.limit_per_input).toBe(50);
     expect(body.input).toHaveLength(1);
+    expect(body.input[0]).toMatchObject({num_of_posts:50,user_to_not_include:[]});
     expect(() => getBudgetConfig({ BRIGHTDATA_RECORD_BUDGET: '1001' })).toThrow();
     expect(() => getBudgetConfig({ BRIGHTDATA_PER_GROUP_LIMIT: '0' })).toThrow();
     expect(() => getBudgetConfig({ BRIGHTDATA_RECORD_BUDGET: '20', BRIGHTDATA_PER_GROUP_LIMIT: '50' })).toThrow();

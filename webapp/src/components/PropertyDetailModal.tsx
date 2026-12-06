@@ -21,7 +21,7 @@ import type { PropertyDTO } from '../types';
 import { triggerHaptic, openExternalUrl } from '../services/telegram';
 import { onPhoneActionClick, openTelegramContact, phoneActionHref, whatsappActionHref } from '../services/contact-actions';
 import { captureEvent } from '../services/analytics';
-import { formatPropertyTypeLabel } from '../formatters';
+import { formatLocationLabel, formatPropertyTypeLabel } from '../formatters';
 import { PhotoWithFallback } from './PhotoWithFallback';
 
 interface PropertyDetailModalProps {
@@ -440,7 +440,7 @@ export const PropertyDetailModal: React.FC<PropertyDetailModalProps> = ({
             <div className="flex items-center gap-2 text-sm text-zinc-700 dark:text-zinc-300">
               <MapPin className="w-4 h-4 text-sky-500 shrink-0" />
               <div>
-                <div>{property.location || property.city}, Cambodia</div>
+                <div>{formatLocationLabel(property.location || property.city)}, Cambodia</div>
                 <div className="text-[11px] text-zinc-400">
                   {property.coordinatePrecision === 'exact'
                     ? 'Exact location supplied'

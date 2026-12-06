@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { launchCamoufox, type CamoufoxBrowser } from './camoufox-server';
+import { launchKhmer24Camoufox, khmer24StorageState } from './khmer24-browser';
 import { classifyKhmer24PageLiveness, isKhmer24ChallengePage } from './khmer24-http';
 import { attachTrafficGuard } from './traffic-guard';
 
@@ -77,12 +77,13 @@ export class Khmer24CamoufoxTransport implements Khmer24PageTransport {
     // identity is an explicit prerequisite for this transport.
     if (!fileExists(devicePath)) throw new Error(`Khmer24 pinned device is missing: ${devicePath}`);
     const launch = dependencies.launch ?? (async (options: { headless: boolean; devicePath: string }): Promise<Khmer24CamoufoxHandle> => {
-      return launchCamoufox(options) as unknown as Promise<CamoufoxBrowser>;
+      return launchKhmer24Camoufox(options) as unknown as Promise<Khmer24CamoufoxHandle>;
     });
+    const storageState = khmer24StorageState(sessionPath, fileExists);
     const handle = await launch({ headless: true, devicePath });
     return new Khmer24CamoufoxTransport(
       handle,
-      fileExists(sessionPath) ? sessionPath : undefined,
+      storageState,
       dependencies.attachGuard ?? (async (page) => attachTrafficGuard(page as never)),
     );
   }

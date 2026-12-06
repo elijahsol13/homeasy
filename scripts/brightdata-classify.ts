@@ -45,6 +45,7 @@ import { ReplayAdapter } from '../src/modules/parser/replay-adapter';
 import { createContainer } from '../src/container';
 import { stableMediaHash } from '../src/modules/parser/media-identity';
 import { facebookRepostCodeKey } from '../src/modules/parser/facebook-repost-key';
+import { resolveBrightDataAcquisition, type BrightDataAcquisitionResolution, type BrightDataRawEnvelope } from '../src/services/brightdata-acquisition';
 
 const OUTPUT_DIR = path.resolve(process.env.BRIGHTDATA_OUTPUT_DIR ?? path.join(process.cwd(), 'tmp', 'brightdata-test'));
 // Sized for Groq free tier on qwen/qwen3.8-27b: ITPM 7,000 / TPM 8K / TPD 200K (console.groq.com/docs/rate-limits).
@@ -56,7 +57,7 @@ const RUN_ID = process.env.BRIGHTDATA_RUN_ID ?? new Date().toISOString().replace
 if (!/^[a-zA-Z0-9_-]{1,64}$/.test(RUN_ID)) throw new Error('Invalid BRIGHTDATA_RUN_ID');
 // Allow bounded/adaptive runs (<10 group files) to be classified from saved raw snapshots.
 const SOURCE_RUN_ID = process.env.BRIGHTDATA_SOURCE_RUN_ID;
-if (SOURCE_RUN_ID && !/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:_[0-9a-f]{6})?$/.test(SOURCE_RUN_ID)) {
+if (!process.env.BRIGHTDATA_REPLAY_FILE && SOURCE_RUN_ID && !/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:_[0-9a-f]{6})?$/.test(SOURCE_RUN_ID)) {
   throw new Error('BRIGHTDATA_SOURCE_RUN_ID must be a raw snapshot run timestamp');
 }
 const BRIGHTDATA_API_BASE = 'https://api.brightdata.com/datasets/v3';
@@ -208,7 +209,7 @@ async function listRawFiles(): Promise<string[]> {
     .sort();
 }
 
-async function loadLatestFullRunRecords(): Promise<FacebookPost[]> {
+async function loadLatestFullRunRecords(acquisition: BrightDataAcquisitionResolution): Promise<FacebookPost[]> {
   const files = await listRawFiles();
   // Pick the most recent RUN_ID prefix that has the full-run summary (> 10 files implies full)
   const prefixCounts = new Map<string, number>();
@@ -224,16 +225,23 @@ async function loadLatestFullRunRecords(): Promise<FacebookPost[]> {
   }
 
   const posts: FacebookPost[] = [];
-  const targetFiles = files.filter((f) => path.basename(f).startsWith(targetPrefix));
+  const targetFiles = files.filter((f) => {
+    const basename = path.basename(f);
+    if (!SOURCE_RUN_ID) return basename.startsWith(targetPrefix);
+    if (!basename.startsWith(`${targetPrefix}_`)) return false;
+    return targetPrefix.length !== 19 || !/^[0-9a-f]{6}_/.test(basename.slice(targetPrefix.length + 1));
+  });
   if (!targetFiles.length) throw new Error(`No Bright Data raw files for run ${targetPrefix}`);
-  for (const file of targetFiles) {
-    const raw = JSON.parse(await fs.readFile(file, 'utf-8')) as { request?: unknown; status?: number; response?: unknown; records?: unknown[] };
+  const envelopes = await Promise.all(targetFiles.map(async file => JSON.parse(await fs.readFile(file, 'utf-8')) as BrightDataRawEnvelope));
+  acquisition.validateRaw(envelopes);
+  for (const [index, file] of targetFiles.entries()) {
+    const raw = envelopes[index];
     let records: unknown[] = [];
     if (Array.isArray(raw.records)) {
       records = raw.records;
     } else if (Array.isArray(raw.response)) {
       records = raw.response;
-    } else if (raw.response && typeof raw.response === 'object' && 'snapshot_id' in raw.response) {
+    } else if (!acquisition.context.acquisition && raw.response && typeof raw.response === 'object' && 'snapshot_id' in raw.response) {
       const snapshotId = String((raw.response as { snapshot_id: string }).snapshot_id);
       console.log(`   Downloading snapshot ${snapshotId} for ${path.basename(file)}...`);
       const snapshotRecords = await downloadSnapshot(snapshotId);
@@ -548,11 +556,12 @@ async function extractDemandBatch(posts: FacebookPost[]): Promise<Map<string, De
   return resultMap;
 }
 
-async function extractDemandAll(posts: FacebookPost[]): Promise<Map<string, DemandExtraction>> {
+async function extractDemandAll(posts: FacebookPost[], strictExtraction: boolean): Promise<Map<string, DemandExtraction>> {
   const inputIds = posts.map((post) => post.id);
   const saved = await loadProgress<Array<{ id: string; value: DemandExtraction; by?: ExtractedBy }>>('demand', inputIds);
   const results = new Map<string, DemandExtraction>();
   for (const entry of saved ?? []) {
+    if (strictExtraction && (!inputIds.includes(entry.id) || !entry.value || typeof entry.value !== 'object')) continue;
     results.set(entry.id, entry.value);
     if (entry.by) extractionProvenance.set(entry.id, entry.by);
   }
@@ -565,11 +574,11 @@ async function extractDemandAll(posts: FacebookPost[]): Promise<Map<string, Dema
     const pending = batch.filter((post) => !results.has(post.id));
     if (!pending.length) continue;
     const map = await extractDemandBatch(pending);
-    if (map.size !== pending.length && process.env.BRIGHTDATA_REPLAY_FILE) {
-      throw new Error(`Demand extraction incomplete at batch ${batchNum}`);
-    }
     for (const [id, value] of map) results.set(id, value);
     await saveProgress('demand', inputIds, [...results].map(([id, value]) => ({ id, value, by: extractionProvenance.get(id) })));
+    if (strictExtraction && pending.some(post => !results.has(post.id))) {
+      throw new Error(`Demand extraction incomplete at batch ${batchNum}`);
+    }
     if (i + DEMAND_EXTRACTION_BATCH_SIZE < total) {
       await sleep(INTER_BATCH_DELAY_MS);
     }
@@ -614,11 +623,12 @@ async function extractSupplyBatch(posts: FacebookPost[]): Promise<Map<string, Li
   return resultMap;
 }
 
-async function extractSupplyAll(posts: FacebookPost[]): Promise<Map<string, ListingExtraction>> {
+async function extractSupplyAll(posts: FacebookPost[], strictExtraction: boolean): Promise<Map<string, ListingExtraction>> {
   const inputIds = posts.map((post) => post.id);
   const saved = await loadProgress<Array<{ id: string; value: ListingExtraction; by?: ExtractedBy }>>('supply', inputIds);
   const results = new Map<string, ListingExtraction>();
   for (const entry of saved ?? []) {
+    if (strictExtraction && (!inputIds.includes(entry.id) || !entry.value || typeof entry.value !== 'object')) continue;
     results.set(entry.id, entry.value);
     if (entry.by) extractionProvenance.set(entry.id, entry.by);
   }
@@ -629,11 +639,11 @@ async function extractSupplyAll(posts: FacebookPost[]): Promise<Map<string, List
     const pending = batch.filter((post) => !results.has(post.id));
     if (!pending.length) continue;
     const map = await extractSupplyBatch(pending);
-    if (map.size !== pending.length && process.env.BRIGHTDATA_REPLAY_FILE) {
-      throw new Error(`Supply extraction incomplete at batch ${Math.floor(i / SUPPLY_EXTRACTION_BATCH_SIZE) + 1}`);
-    }
     for (const [id, value] of map) results.set(id, value);
     await saveProgress('supply', inputIds, [...results].map(([id, value]) => ({ id, value, by: extractionProvenance.get(id) })));
+    if (strictExtraction && pending.some(post => !results.has(post.id))) {
+      throw new Error(`Supply extraction incomplete at batch ${Math.floor(i / SUPPLY_EXTRACTION_BATCH_SIZE) + 1}`);
+    }
     if (i + SUPPLY_EXTRACTION_BATCH_SIZE < total) await sleep(SUPPLY_BATCH_DELAY_MS);
   }
   return results;
@@ -773,10 +783,10 @@ function buildGroupReport(
 
   // Unique = first-seen cluster credit belongs to this group.
   const firstSeenSupplyIds = supplyPosts
-    .filter((p) => dedup.supplyClusters.has(supplyRepostKey(p) ?? '') && dedup.supplyClusters.get(supplyRepostKey(p) ?? '')?.id === p.id)
+    .filter((p) => dedup.supplyClusters.get(supplyRepostKey(p) ?? '') === p)
     .map((p) => p.id);
   const firstSeenDemandIds = demandPosts
-    .filter((p) => dedup.demandClusters.has(demandRepostKey(p) ?? '') && dedup.demandClusters.get(demandRepostKey(p) ?? '')?.id === p.id)
+    .filter((p) => dedup.demandClusters.get(demandRepostKey(p) ?? '') === p)
     .map((p) => p.id);
 
   const uniqueSupply = firstSeenSupplyIds.length;
@@ -812,6 +822,13 @@ async function main() {
   console.log(`🏷️  Run ID: ${RUN_ID}`);
   console.log('📂 Loading raw Bright Data records...');
   const replayFile = process.env.BRIGHTDATA_REPLAY_FILE;
+  const acquisition = resolveBrightDataAcquisition({
+    replayFile, sourceRunId: SOURCE_RUN_ID,
+    controlDb: process.env.BRIGHTDATA_CONTROL_DB,
+    jobId: process.env.BRIGHTDATA_CONTROL_JOB_ID,
+  });
+  const strictExtraction = Boolean(acquisition.context.acquisition || replayFile);
+  let posts = replayFile ? await loadReplayRecords(replayFile) : await loadLatestFullRunRecords(acquisition);
   const previewSource = process.argv.includes('--preview-source');
   const canonicalIngestion = !previewSource && !process.argv.includes('--classify-only') && !process.argv.includes('--no-ingest');
   const db = canonicalIngestion ? new DatabaseSync(path.resolve(env.DATABASE_PATH)) : null;
@@ -829,7 +846,6 @@ async function main() {
     if ((migration.version ?? 0) < 44) throw new Error('Apply database migrations through v44 before canonical ingestion');
     sourceRepo = new SourceIngestionRepository(db);
   }
-  let posts = replayFile ? await loadReplayRecords(replayFile) : await loadLatestFullRunRecords();
   if (replayFile) console.log(`♻️  Replaying local records from ${replayFile} (no Bright Data snapshot requests)`);
   const limit = Number(process.env.CLASSIFY_LIMIT ?? '0');
   if (limit > 0 && limit < posts.length) {
@@ -908,7 +924,7 @@ async function main() {
     const representatives = [...supplyClusters.values()].map((members) => members[0]);
     const needsSupplyExtraction = representatives.filter((post) => !post.listingExtraction);
     console.log(`\n🔑 Step 2/4: Extracting supply listings via AiRouter: ${supplyPosts.length} supply posts -> ${needsSupplyExtraction.length} new/changed representatives`);
-    const supplyExtractions = needsSupplyExtraction.length > 0 ? await extractSupplyAll(needsSupplyExtraction) : new Map<string, ListingExtraction>();
+    const supplyExtractions = needsSupplyExtraction.length > 0 ? await extractSupplyAll(needsSupplyExtraction, strictExtraction) : new Map<string, ListingExtraction>();
     for (const post of representatives) if (post.listingExtraction) supplyExtractions.set(post.id, post.listingExtraction);
     for (const members of supplyClusters.values()) {
       const listing = supplyExtractions.get(members[0].id) ?? null;
@@ -947,7 +963,7 @@ async function main() {
 
     console.log('\n📋 Step 3/4: Extracting structured demand fields...');
     const demandToExtract = demandPosts.filter((post) => !post.demandExtraction);
-    const demandExtractions = demandToExtract.length > 0 ? await extractDemandAll(demandToExtract) : new Map<string, DemandExtraction>();
+    const demandExtractions = demandToExtract.length > 0 ? await extractDemandAll(demandToExtract, strictExtraction) : new Map<string, DemandExtraction>();
     for (const post of demandPosts) if (post.demandExtraction) demandExtractions.set(post.id, post.demandExtraction);
     for (const post of demandPosts) {
       post.demandExtraction = demandExtractions.get(post.id) ?? null;
@@ -957,6 +973,17 @@ async function main() {
     const demandWithCriteria = demandPosts.filter((p) => p.demandExtraction && hasActionableCriteria(p.demandExtraction)).length;
     console.log(`   demand extracted ${demandExtractions.size}/${demandPosts.length}; with at least one actionable criterion: ${demandWithCriteria}`);
     demandStats = { demandPosts: demandPosts.length, extracted: demandExtractions.size, withActionableCriteria: demandWithCriteria };
+  }
+
+  if (acquisition.context.acquisition && (
+    classified.some(post => !VALID_CLASSES.includes(post.classification)) ||
+    !supplyStats || !demandStats ||
+    supplyPosts.some(post => !post.listingExtraction || typeof post.listingExtraction !== 'object') ||
+    demandPosts.some(post => !post.demandExtraction || typeof post.demandExtraction !== 'object') ||
+    supplyStats.extractedClusters !== supplyStats.repostClusters ||
+    demandStats.extracted !== demandStats.demandPosts
+  )) {
+    throw new Error('Scheduled Bright Data classification or extraction incomplete before ingestion');
   }
 
   console.log('\n🧮 Step 4/4: Computing global deduplication and per-group reports...');
@@ -1010,9 +1037,7 @@ async function main() {
 
   if (db && canonicalIngestion) {
       const container = createContainer({ db });
-      const result = await container.ingestionService.ingestBatch(new ReplayAdapter(outFile), {
-        runType: 'DISCOVERY', ingestionMethod: 'BRIGHTDATA', parserVersion: 'brightdata-unified-v1',
-      });
+      const result = await container.ingestionService.ingestBatch(new ReplayAdapter(outFile), acquisition.context);
       console.log('📥 Canonical ingestion:', JSON.stringify({
         rawReceived: result.inputItems, newSourceItems: result.newSourceItems,
         changedSourceItems: result.updatedSourceItems, unchangedSourceItems: result.unchangedSourceItems,

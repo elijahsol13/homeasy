@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { assessSiemReapGeography } from './source-geography';
 import { sourceRoomCounts } from './source-room-counts';
 import { sourceAskingPrices, sourceMonthlyPrices } from './source-price';
+import { persistedSourceEvidence, persistedSourceHeading } from './khmer24-source-text';
 
 export const MODERATION_POLICY_VERSION = 'source-corroborated-crossposts-v13';
 
@@ -79,8 +80,16 @@ function sourceTitleFromPayload(rawPayloadJson: string | null): string {
 
 export function evaluateModerationCandidate(row: ModerationCandidate): ModerationDecision {
   const reasons: string[] = [];
-  const raw = row.raw_text ?? '';
   const hold = (reason: string) => reasons.push(reason);
+  let payload: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(row.raw_payload_json ?? '{}');
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) payload = parsed as Record<string, unknown>;
+    else hold('UNPARSEABLE_SOURCE_PAYLOAD');
+  } catch { hold('UNPARSEABLE_SOURCE_PAYLOAD'); }
+  const evidence = persistedSourceEvidence(row.source_type, payload, row.raw_text);
+  const raw = evidence.body ?? '';
+  if (evidence.uncertain) hold('SOURCE_TEXT_PROVENANCE_UNCERTAIN');
   const generatedDefaultHold = row.decision_origin === 'DEFAULT_PENDING'
     && row.review_reason === 'Canonical-only listing requires explicit moderation';
   if (row.review_reason && !generatedDefaultHold) hold('PRIOR_MANUAL_REVIEW_REASON');
@@ -108,11 +117,7 @@ export function evaluateModerationCandidate(row: ModerationCandidate): Moderatio
   // fields are corroboration, never grounds to infer an offer from landmarks.
   // Only use the verbatim source heading if retained by the scraper. The
   // canonical title can be AI-generated, so it is not independent evidence.
-  let sourceTitle = '';
-  try {
-    const data = JSON.parse(row.raw_payload_json ?? '{}') as { listing?: { source_title?: unknown } };
-    if (typeof data.listing?.source_title === 'string') sourceTitle = data.listing.source_title;
-  } catch { /* Malformed payload is separately reported below. */ }
+  const sourceTitle = persistedSourceHeading(row.source_type, payload, row.raw_text);
   const geo = assessSiemReapGeography({ rawText: `${sourceTitle}\n${raw}`, title: row.title, description: row.description, city: row.city });
   if (geo.tier !== 'EXACT_CITY') hold(geo.flags.length ? geo.flags.join(',') : 'SOURCE_CITY_NOT_EXPLICIT');
   const headline = `${sourceTitle}\n${raw.slice(0, 650)}`;
@@ -127,8 +132,6 @@ export function evaluateModerationCandidate(row: ModerationCandidate): Moderatio
   if (advertisesPropertySale(`${sourceTitle}\n${raw}`)) hold('MIXED_OR_SALE_OFFER');
   if (/(?:already\s+rented|no\s+longer\s+available|rented\s+out)/i.test(raw)) hold('SOURCE_NO_LONGER_AVAILABLE');
 
-  let payload: Record<string, unknown> = {};
-  try { payload = JSON.parse(row.raw_payload_json ?? '{}') as Record<string, unknown>; } catch { hold('UNPARSEABLE_SOURCE_PAYLOAD'); }
   if (sourceExplicitlyRejected(row.raw_payload_json)) hold('AI_CLASSIFIED_UNSUPPORTED');
   const listing = (payload.listing ?? payload.listingFacts ?? payload.listingExtraction ?? {}) as Record<string, unknown>;
   const declaredPrice = listing.price == null ? NaN : Number(listing.price);
@@ -337,7 +340,17 @@ export function findSourceGroundedDuplicate(
     JOIN canonical_listing_source_occurrences o ON o.id=l.primary_source_occurrence_id AND o.is_current=1
     JOIN source_items s ON s.id=o.source_item_id
     WHERE l.id=?`).get(listingId) as Original | undefined;
-  if (!current?.raw_text) return null;
+  const originalBody = (source: Original): string | null => {
+    if (source.source_type !== 'KHMER24') return source.raw_text;
+    try {
+      const payload: unknown = JSON.parse(source.raw_payload_json ?? 'null');
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+      return persistedSourceEvidence(source.source_type, payload as Record<string, unknown>, source.raw_text).body;
+    } catch { return null; }
+  };
+  if (!current) return null;
+  const currentBody = originalBody(current);
+  if (!currentBody) return null;
 
   const normalize = (value: string): string => value.normalize('NFKC').toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' ');
@@ -345,12 +358,10 @@ export function findSourceGroundedDuplicate(
     const match = title.match(/(?:#\s*([a-z0-9]{3,14})\b|\b(?:property|listing|unit)\s*(?:id|code|no)\s*[:#-]?\s*([a-z0-9-]{3,14})\b)/i);
     return match?.[1] ?? match?.[2] ?? null;
   };
-  const originalInfo = (raw: string | null): { title: string; author: string; code: string | null } => {
+  const originalInfo = (source: Original): { title: string; author: string; code: string | null } => {
     try {
-      const payload = JSON.parse(raw ?? '{}') as {
-        userUrl?: unknown; listing?: { source_title?: unknown };
-      };
-      const sourceTitle = typeof payload.listing?.source_title === 'string' ? payload.listing.source_title : '';
+      const payload = JSON.parse(source.raw_payload_json ?? '{}') as Record<string, unknown>;
+      const sourceTitle = persistedSourceHeading(source.source_type, payload, source.raw_text);
       return { title: normalize(sourceTitle), code: propertyCode(sourceTitle),
       author: typeof payload.userUrl === 'string' ? payload.userUrl.trim() : '' };
     } catch { return { title: '', author: '', code: null }; }
@@ -366,9 +377,9 @@ export function findSourceGroundedDuplicate(
     }
     return (2 * shared) / (a.length + b.length);
   };
-  const text = normalize(current.raw_text);
+  const text = normalize(currentBody);
   if (text.length < 130) return null;
-  const info = originalInfo(current.raw_payload_json);
+  const info = originalInfo(current);
   // Some Facebook reposts preserve a property reference in the original body
   // while their generated headings, authors, or canonical city/price differ.
   // A labelled, alphanumeric reference plus substantial source-text overlap is
@@ -379,7 +390,7 @@ export function findSourceGroundedDuplicate(
       .filter(code => /[A-Z]/.test(code) && /\d/.test(code));
     return new Set(matches).size === 1 ? matches[0]! : null;
   };
-  const code = explicitCode(current.raw_text);
+  const code = explicitCode(currentBody);
   if (code) {
     const codeMatches = db.prepare(`SELECT l.id,l.price,l.city,l.bedrooms,l.bathrooms,
         s.source_type,s.raw_text,s.raw_payload_json
@@ -393,19 +404,20 @@ export function findSourceGroundedDuplicate(
           OR (m.review_status='pending' AND l.id<?))
       ORDER BY CASE m.review_status WHEN 'approved' THEN 0 ELSE 1 END,l.id`)
       .all(listingId,current.source_type,listingId) as Original[];
-    const sourceRooms = sourceRoomCounts(current.raw_text);
+    const sourceRooms = sourceRoomCounts(currentBody);
     for (const other of codeMatches) {
-      if (!other.raw_text || explicitCode(other.raw_text) !== code
+      const otherBody = originalBody(other);
+      if (!otherBody || explicitCode(otherBody) !== code
         || (current.price !== null && other.price !== null && current.price !== other.price)
         || (current.city && other.city && current.city !== other.city)
         || (current.bedrooms !== null && other.bedrooms !== null && current.bedrooms !== other.bedrooms)
         || (current.bathrooms !== null && other.bathrooms !== null && current.bathrooms !== other.bathrooms)) continue;
-      const otherRooms = sourceRoomCounts(other.raw_text);
+      const otherRooms = sourceRoomCounts(otherBody);
       if ((sourceRooms.bedrooms !== null && otherRooms.bedrooms !== null
           && sourceRooms.bedrooms !== otherRooms.bedrooms)
         || (sourceRooms.bathrooms !== null && otherRooms.bathrooms !== null
           && sourceRooms.bathrooms !== otherRooms.bathrooms)) continue;
-      const otherText = normalize(other.raw_text);
+      const otherText = normalize(otherBody);
       if (otherText.length >= 130 && dice(text, otherText) >= 0.70) {
         return { listingId: other.id, reason: 'MATCHING_ORIGINAL_PROPERTY_CODE' };
       }
@@ -428,9 +440,9 @@ export function findSourceGroundedDuplicate(
     if (other.source_type !== current.source_type
       || (current.bedrooms !== null && other.bedrooms !== null && current.bedrooms !== other.bedrooms)
       || (current.bathrooms !== null && other.bathrooms !== null && current.bathrooms !== other.bathrooms)) continue;
-    const otherText = normalize(other.raw_text ?? '');
+    const otherText = normalize(originalBody(other) ?? '');
     if (otherText.length < 130) continue;
-    const otherInfo = originalInfo(other.raw_payload_json);
+    const otherInfo = originalInfo(other);
     const sameTitle = Boolean(info.title && info.title === otherInfo.title);
     const sameAuthor = Boolean(info.author && info.author === otherInfo.author);
     if (text === otherText && (sameTitle || (!info.title && !otherInfo.title && sameAuthor))) {

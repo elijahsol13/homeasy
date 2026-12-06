@@ -114,6 +114,18 @@ describe('canonical facts → legacy projection', () => {
     expect(clean).toMatchObject({ price: 25000, bedrooms: 2, bathrooms: null });
   });
 
+  test('projects canonical physical landmarks and explicit empty amenities without inferring location', () => {
+    const clean = normalizeRawToClean(RawListingSchema.parse({
+      title: 'Studio', description: 'Studio for rent near Phsar Leu and Pub Street.',
+      price: 250, currency: 'USD', type: 'rent', city: 'siem_reap',
+      amenities: ['air_conditioner'], marketing_landmarks: ['old marketing landmark'],
+      listing_facts_json: JSON.stringify({ ...facts, landmarks: ['Phsar Leu Market'],
+        marketing_landmarks: ['near Pub Street'], discovered_amenities: [] }),
+    }))!;
+    expect(clean).toMatchObject({ landmarks: ['Phsar Leu Market'], primary_landmark: 'Phsar Leu Market',
+      amenities: [], marketing_landmarks: ['near Pub Street'], location: '', latitude: null, longitude: null });
+  });
+
   test('clean monetary column never resurrects a canonical null price or missing currency', () => {
     for (const unknown of [{ price: null, currency: null }, { price: 250, currency: null }]) {
       const clean = normalizeRawToClean(RawListingSchema.parse({

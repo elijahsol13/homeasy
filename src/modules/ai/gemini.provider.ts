@@ -4,6 +4,7 @@ import { ProviderError, type AiProvider, type AiRunMetric } from './types';
 import { nextPacificMidnight } from './quota-clock';
 
 const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+const REQUEST_TIMEOUT_MS = 120_000;
 
 function sanitizeJson(value: string): string {
   return value.replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
@@ -30,7 +31,10 @@ export class GeminiProvider implements AiProvider {
     const start = performance.now();
     const model = params.model ?? DEFAULT_MODEL;
     if (!this.apiKey) throw new Error('GEMINI_API_KEY is not configured');
-    this.genAI ??= new GoogleGenAI({ apiKey: this.apiKey });
+    this.genAI ??= new GoogleGenAI({
+      apiKey: this.apiKey,
+      httpOptions: { timeout: REQUEST_TIMEOUT_MS, retryOptions: { attempts: 1 } },
+    });
     const fail = (reason: string, retryAfterMs?: number, inputTokens?: number, outputTokens?: number): never => {
       throw new ProviderError('Gemini: ' + reason.slice(0, 120), {
         provider: this.name, model, startedAt,
@@ -52,11 +56,14 @@ export class GeminiProvider implements AiProvider {
           temperature: params.temperature ?? 0.1,
           maxOutputTokens: params.maxOutputTokens ?? 2048,
           responseSchema: params.schema,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          thinkingConfig: { thinkingLevel: model.startsWith('gemma-') ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW },
         },
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      if ((err instanceof Error && err.name === 'AbortError') || /\bAbortError\b|This operation was aborted/i.test(message)) {
+        return fail('Request timeout after 120 seconds', 60_000);
+      }
       const retryMatch = message.match(/retry(?:Delay| in| after)[^\d]*([\d.]+)s/i);
       const daily = /requests.per.day|per.day|RPD|daily|free_tier_requests/i.test(message);
       const retryAfterMs = daily ? nextPacificMidnight(Date.now()) - Date.now()

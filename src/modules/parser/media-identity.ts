@@ -17,8 +17,9 @@ export function stableMediaIdentity(rawUrl: string): string | null {
   }
 }
 
-export function stableMediaHash(rawUrls: string[]): string | null {
-  const identities = [...new Set(rawUrls.map(stableMediaIdentity).filter((value): value is string => Boolean(value)))].sort();
+export function stableMediaHash(rawUrls: string[], preserveOrder = false): string | null {
+  const identities = [...new Set(rawUrls.map(stableMediaIdentity).filter((value): value is string => Boolean(value)))];
+  if (!preserveOrder) identities.sort();
   return identities.length ? createHash('sha256').update(identities.join('\n')).digest('hex') : null;
 }
 

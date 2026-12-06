@@ -82,4 +82,21 @@ describe('Bright Data accepted snapshot recovery without another paid POST', () 
     expect(state.groups[groupUrl]).toBeUndefined();
     expect((JSON.parse(await fs.readFile(job.file, 'utf8')) as { records: unknown[] }).records).toHaveLength(2);
   });
+
+  test('mixed downloaded records preserve raw evidence without modifying the monitor', async () => {
+    await pendingRaw();
+    const [job] = await findPendingSnapshots(directory);
+    const records = [{ post_id: 'valid', content: 'Apartment for rent' }, { error: 'Provider failure' }];
+    const fetchMock = jest.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ status: 'ready' }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(records), { status: 200 }));
+    globalThis.fetch = fetchMock as typeof fetch;
+    const state = newMonitorState();
+    const before = JSON.stringify(state);
+    expect(await recoverAcceptedSnapshot(job, state)).toMatchObject({ state: 'failed', records: 2 });
+    expect(JSON.stringify(state)).toBe(before);
+    expect((JSON.parse(await fs.readFile(job.file, 'utf8')) as { records: unknown[] }).records).toEqual(records);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.every(([, options]) => options?.method !== 'POST')).toBe(true);
+  });
 });

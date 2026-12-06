@@ -9,6 +9,7 @@ import { env } from '../../../config/env';
 import { HostedMediaRepository, type GalleryPhotoInput } from '../../media/hosted-media.repo';
 import { storeEncodedPhotoSync } from '../../media/hosted-media-store';
 import { facebookPostIdentity } from '../../parser/facebook-og-media-refresh';
+import { facebookGroupMatches } from '../../parser/facebook-story-media';
 import { constantTimeBearer } from './internal-ingest-helpers';
 
 const encodedPhoto = z.string().min(1).max(3_000_000).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/);
@@ -58,7 +59,8 @@ export const facebookMediaRoutes: FastifyPluginAsync<{ container: AppContainer }
       WHERE source_type='FACEBOOK_GROUP' AND group_id=? AND external_id=? LIMIT 2`)
       .all(input.groupId, input.postId) as Array<{ id: number; canonical_url: string }>;
     const identity = sources.length === 1 ? facebookPostIdentity(sources[0].canonical_url) : null;
-    if (!identity || identity.groupId !== input.groupId || identity.postId !== input.postId) {
+    if (!identity || identity.postId !== input.postId
+      || !facebookGroupMatches(identity.groupId, input.groupId)) {
       return reply.code(404).send({ error: 'Source post not found' });
     }
     const source = sources[0];

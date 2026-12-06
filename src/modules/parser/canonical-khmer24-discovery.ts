@@ -5,7 +5,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { assertLegacyPropertiesUnchanged, installLegacyPropertiesWriteGuard, snapshotLegacyProperties } from '../../database/legacy-write-guard';
 import type { IngestionService } from './ingestor';
 import { Khmer24LiveAdapter, type LiveListingEnvelope } from './live-source-adapters';
-import { launchCamoufox, type CamoufoxBrowser } from './camoufox-server';
+import type { CamoufoxBrowser } from './camoufox-server';
+import { launchKhmer24Camoufox } from './khmer24-browser';
 import type { RawListing } from './schemas';
 
 const MAX_DISCOVERY_ITEMS = 10;
@@ -79,7 +80,7 @@ export class CanonicalKhmer24DiscoveryRunner {
     });
     let camoufox: CamoufoxBrowser | undefined;
     try {
-      camoufox = await launchCamoufox({ headless: true, devicePath });
+      camoufox = await launchKhmer24Camoufox({ headless: true, devicePath });
       const listings: RawListing[] = [];
       let targetCount = 0;
       for (const target of targets) {

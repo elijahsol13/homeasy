@@ -17,6 +17,21 @@ const listing = {
   specs: { electricity: null, water: null, cleaning: null, restrictions: [], amenities: [], landmarks: [], marketingLandmarks: [] },
 } satisfies PropertyDTO;
 
+it('displays a repeated city-only address once', async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<PropertyCard property={{ ...listing, location: 'Siem Reap, Siem Reap, Siem Reap' }} onSelect={vi.fn()} onToggleFavorite={vi.fn()} />));
+    expect(host.textContent).toContain('Siem Reap');
+    expect(host.textContent).not.toContain('Siem Reap, Siem Reap');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
 it('exposes the current favorite state and action to assistive technology', async () => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   const host = document.createElement('div');

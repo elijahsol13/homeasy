@@ -132,13 +132,13 @@ describe('Canonical Khmer24 freshness', () => {
       maxItems: 1,
       minDelayMs: 0,
       now: () => now,
-      fetchHtml: async () => { fetchCalls++; return '<script type="application/ld+json">{"@type":"Product"}</script>'; },
+      fetchHtml: async () => { fetchCalls++; return '<script type="application/ld+json">{"@type":"Product","sku":"1001","name":"Fixture"}</script>'; },
     });
     const second = await executor.execute([planItem], {
       maxItems: 1,
       minDelayMs: 0,
       now: () => now,
-      fetchHtml: async () => { fetchCalls++; return '<script type="application/ld+json">{"@type":"Product"}</script>'; },
+      fetchHtml: async () => { fetchCalls++; return '<script type="application/ld+json">{"@type":"Product","sku":"1001","name":"Fixture"}</script>'; },
     });
 
     expect(disabled).toMatchObject({ disabled: true, checked: 0 });
@@ -233,7 +233,7 @@ describe('Canonical Khmer24 freshness', () => {
     };
     const calls: string[] = [];
     const transport = {
-      fetchHtml: async (url: string) => { calls.push(`fetch:${url}`); return '<script type="application/ld+json">{"@type":"Product"}</script>'; },
+      fetchHtml: async (url: string) => { calls.push(`fetch:${url}`); return '<script type="application/ld+json">{"@type":"Product","sku":"1001","name":"Fixture"}</script>'; },
       close: async () => { calls.push('close'); },
     };
 
@@ -321,8 +321,8 @@ describe('Canonical Khmer24 freshness', () => {
     const failures: unknown[] = [
       ...diagnostics.map((diagnostic) => new Khmer24HttpTransportError(diagnostic)),
       new Khmer24HttpResponseError(403, 'https://www.khmer24.com/blocked'),
-      new Khmer24HttpResponseError(404, 'https://www.khmer24.com/missing'),
-      new Khmer24HttpResponseError(410, 'https://www.khmer24.com/gone'),
+      new Khmer24HttpResponseError(404, listings[7]!.sourceUrl),
+      new Khmer24HttpResponseError(410, listings[8]!.sourceUrl),
     ];
     let failureIndex = 0;
     const report = await new CanonicalKhmer24FreshnessExecutor(db).execute(plan, {
@@ -344,4 +344,52 @@ describe('Canonical Khmer24 freshness', () => {
       FROM availability_checks WHERE source_occurrence_id=?`).get(listings[0]?.occurrenceId);
     expect(saved).toEqual({ code: 'ENOTFOUND' });
   });
+  it.each([
+    [200, 'same', false, 'matching', 'ALIVE'],
+    [404, 'same', false, 'empty', 'REMOVED'],
+    [410, 'same', false, 'empty', 'REMOVED'],
+    [200, 'same', false, 'terminal', 'REMOVED'],
+    [403, 'same', false, 'matching', 'UNKNOWN'],
+    [429, 'same', false, 'terminal', 'UNKNOWN'],
+    [503, 'same', false, 'matching', 'UNKNOWN'],
+    [null, 'same', false, 'matching', 'UNKNOWN'],
+    [200, 'same', true, 'matching', 'UNKNOWN'],
+    [404, 'same', true, 'terminal', 'UNKNOWN'],
+    [200, 'other', false, 'matching', 'UNKNOWN'],
+    [410, 'other', false, 'terminal', 'UNKNOWN'],
+    [200, 'foreign', false, 'matching', 'UNKNOWN'],
+    [200, 'same', false, 'unrelated', 'UNKNOWN'],
+    [200, 'same', false, 'generic', 'UNKNOWN'],
+  ] as const)('respects navigation evidence (%s, %s, %s, %s)', async (navigationStatus, destination, challengeOrBlock, body, expected) => {
+    const listing = seedListing();
+    const html = body === 'matching' ? '<script type="application/ld+json">{"@type":"Product","sku":"1001","name":"Fixture"}</script>'
+      : body === 'unrelated' ? '<script type="application/ld+json">{"@type":"Product","sku":"9999","name":"Other"}</script>'
+      : body === 'generic' ? '<script type="application/ld+json">{"@type":"Product","name":"Generic"}</script>'
+      : body === 'terminal' ? 'This ad is no longer available' : '';
+    const finalUrl = destination === 'same' ? 'https://khmer24.com/en/changed-slug-adid-1001'
+      : destination === 'other' ? 'https://www.khmer24.com/post-adid-9999' : 'https://example.com/post-adid-1001';
+    const fetchHtml = jest.fn(async () => { throw new Error('unexpected fallback'); });
+    const close = jest.fn(async () => {});
+    const transport = { fetchHtml, close, fetchPage: async () => ({
+      html, navigationStatus, finalUrl, title: '', htmlBytes: Buffer.byteLength(html), elapsedMs: 1,
+      markers: { listing: body === 'matching', removedOrNotFound: body === 'terminal', challengeOrBlock, unexpected: false },
+    }) };
+    const report = await new CanonicalKhmer24FreshnessExecutor(db).execute([{
+      ...listing, planKey: 'navigation', lastSeenAt: '2026-09-01T00:00:00.000Z', priority: 90, reasons: ['fixture'],
+    }], { maxItems: 1, minDelayMs: 0, now: () => now, transport });
+    expect(report.items[0]?.result).toBe(expected);
+    expect(report.items[0]?.transport).not.toHaveProperty('html');
+    expect(fetchHtml).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not count a thrown terminal status for a different final URL', async () => {
+    const listing = seedListing();
+    const report = await new CanonicalKhmer24FreshnessExecutor(db).execute([{
+      ...listing, planKey: 'redirected-terminal', lastSeenAt: '2026-09-01T00:00:00.000Z', priority: 90, reasons: ['fixture'],
+    }], { maxItems: 1, minDelayMs: 0, now: () => now,
+      fetchHtml: async () => { throw new Khmer24HttpResponseError(404, 'https://www.khmer24.com/missing'); } });
+    expect(report.items[0]?.result).toBe('UNKNOWN');
+  });
+
 });

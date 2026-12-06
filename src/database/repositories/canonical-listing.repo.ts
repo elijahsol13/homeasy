@@ -521,18 +521,27 @@ export class CanonicalListingRepository {
     const originalMapsUrl=nonEmpty(row.source_maps_url);
     const sourceText=[nonEmpty(row.source_title),nonEmpty(row.raw_text)].filter(Boolean).join('\n');
     const sourceLabelledUrl=extractPropertyMapUrlFromText(sourceText);
+    // Historical Facebook records may predate the persisted source-map envelope.
+    // An author-labelled shortlink can be retained as a link, without a GPS claim.
+    const legacyUrl=row.source_type==='FACEBOOK_GROUP' && !originalMapsUrl
+      && !nonEmpty(row.source_map_original_url) && sourceLabelledUrl
+      ?new URL(sourceLabelledUrl):null;
+    const legacyShortlink=legacyUrl && legacyUrl.protocol==='https:' && !legacyUrl.username
+      && !legacyUrl.password && !legacyUrl.port && (legacyUrl.hostname==='maps.app.goo.gl'
+        || legacyUrl.hostname==='goo.gl' && legacyUrl.pathname.startsWith('/maps/'))
+      ?sourceLabelledUrl:null;
     const sourceMapsUrl=originalMapsUrl && isGoogleMapsUrl(originalMapsUrl) && (
       row.source_type==='KHMER24'
       || row.source_type==='FACEBOOK_GROUP' && sourceLabelledUrl===nonEmpty(row.source_map_original_url)
         && (originalMapsUrl===sourceLabelledUrl || isGoogleMapsDestinationUrl(originalMapsUrl))
     )
-      ?originalMapsUrl:null;
+      ?originalMapsUrl:legacyShortlink;
     const untrustedKhmer24Gps=(lat:unknown,lng:unknown):boolean=>row.source_type==='KHMER24'
       && typeof lat==='number'&&typeof lng==='number'&&isKnownKhmer24AdministrativePin(lat,lng);
     // Prevent a historic district centre from leaking back via a synthesized
     // Maps URL even after the listing fact / property coordinate is suppressed.
-    const sourceMapCoords=sourceMapsUrl?extractCoordinatesFromMapsUrl(sourceMapsUrl):null;
-    const sourceMapPin=sourceMapsUrl?extractPropertyPinCoordinatesFromMapsUrl(sourceMapsUrl):null;
+    const sourceMapCoords=sourceMapsUrl&&!legacyShortlink?extractCoordinatesFromMapsUrl(sourceMapsUrl):null;
+    const sourceMapPin=sourceMapsUrl&&!legacyShortlink?extractPropertyPinCoordinatesFromMapsUrl(sourceMapsUrl):null;
     const mapsUrl=sourceMapCoords&&(!sourceMapPin
       || untrustedKhmer24Gps(sourceMapCoords.latitude,sourceMapCoords.longitude))
       ?null:sourceMapsUrl;
@@ -554,7 +563,8 @@ export class CanonicalListingRepository {
     const sourceUrl=nonEmpty(row.occurrence_source_url)??nonEmpty(row.item_source_url)??nonEmpty(row.canonical_url);
     const postedAt=nonEmpty(row.posted_at)??nonEmpty(row.published_at);
     const updatedAt=nonEmpty(row.occurrence_last_seen_at)??nonEmpty(row.last_seen_at)??'';
-    const amenities=stringList(row.amenities).length?stringList(row.amenities):stringList(facts.discovered_amenities??facts.amenities);
+    const factAmenities=facts.discovered_amenities??facts.amenities;
+    const amenities=Array.isArray(factAmenities)?stringList(factAmenities):stringList(row.amenities);
     const restrictions=stringList(row.restrictions);
     const factsLandmarks=stringList(row.facts_landmarks??facts.landmarks);
     const marketing=stringList(row.facts_marketing_landmarks??facts.marketing_landmarks);

@@ -15,6 +15,7 @@ import { facebookIngestRoutes } from './routes/facebook-ingest.routes';
 import { facebookMediaRoutes } from './routes/facebook-media.routes';
 import { khmer24IngestRoutes } from './routes/khmer24-ingest.routes';
 import { createBot } from '../bot/bot';
+import { SavedListingRetryWorker } from '../parser/saved-listing-retry';
 
 export interface BuildServerOptions {
   container: AppContainer;
@@ -115,6 +116,18 @@ export async function startApiServer(container: AppContainer): Promise<FastifyIn
   const app = await buildApiServer({ container, logger: true });
 
   try {
+    if (env.HOMEASY_DEPLOYMENT_ROLE === 'vps' || (!env.FB_INGEST_URL && !env.K24_INGEST_URL)) {
+      const worker = new SavedListingRetryWorker(container);
+      let running: Promise<boolean> | undefined;
+      const timer = setInterval(() => {
+        if (!running) running = worker.runOne().catch((error) => {
+          app.log.error(error, 'Saved listing retry failed');
+          return false;
+        }).finally(() => { running = undefined; });
+      }, 30_000);
+      timer.unref();
+      app.addHook('onClose', async () => { clearInterval(timer); await running; });
+    }
     const address = await app.listen({
       port: env.API_PORT,
       host: env.API_HOST,

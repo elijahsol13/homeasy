@@ -66,6 +66,7 @@
     "@fastify/cors": "^11.3.0",
     "@fastify/rate-limit": "^11.2.0",
     "@google/genai": "^2.20.0",
+    "@huggingface/tokenizers": "0.2.0",
     "cheerio": "^1.2.0",
     "dotenv": "^16.4.5",
     "fastify": "^5.12.3",

@@ -3,7 +3,10 @@ import { Khmer24CamoufoxTransport } from '../src/modules/parser/khmer24-camoufox
 import { classifyKhmer24PageLiveness } from '../src/modules/parser/khmer24-http';
 
 describe('Khmer24 Camoufox transport', () => {
-  it('uses one guarded browser with optional session state and closes each page/context', async () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it.each([false, true])('uses one guarded browser and closes resources (authenticated=%s)', async (authenticated) => {
+    jest.replaceProperty(process, 'env', { ...process.env, K24_USE_SESSION: String(authenticated) });
     const calls: string[] = [];
     const page = {
       goto: async () => { calls.push('goto'); return null; },
@@ -34,7 +37,7 @@ describe('Khmer24 Camoufox transport', () => {
     await transport.close();
 
     expect(calls).toEqual([
-      'launch', 'newContext:/repo/data/k24_session.json', 'newPage', 'guard', 'goto',
+      'launch', authenticated ? 'newContext:/repo/data/k24_session.json' : 'newContext:none', 'newPage', 'guard', 'goto',
       'page.close', 'context.close', 'browser.close',
     ]);
   });

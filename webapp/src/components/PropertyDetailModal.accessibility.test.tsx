@@ -59,6 +59,17 @@ describe('property detail dialog keyboard access', () => {
     });
   }
 
+  it('displays a repeated city once without collapsing a named sangkat into the city', async () => {
+    await render({ ...listing, location: 'Siem Reap, Siem Reap, Siem Reap' });
+    expect(host.textContent).toContain('Siem Reap, Cambodia');
+    expect(host.textContent).not.toContain('Siem Reap, Siem Reap');
+    expect(host.textContent).toContain('City-level only · area not confirmed');
+
+    await render({ ...listing, location: 'Sangkat Siem Reap, Siem Reap', locationKey: 'siem_reap', coordinatePrecision: 'district' });
+    expect(host.textContent).toContain('Sangkat Siem Reap, Siem Reap, Cambodia');
+    expect(host.textContent).toContain('Approximate district location');
+  });
+
   it('focuses the Close button when opened, handles Escape and restores the opener on close', async () => {
     await render(listing);
     const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;

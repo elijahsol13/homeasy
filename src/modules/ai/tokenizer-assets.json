@@ -1,0 +1,18 @@
+{
+  "qwen": {
+    "repository": "Qwen/Qwen3.8-27B",
+    "revision": "99b86b45e7124815a86483239f319884fdec3edd",
+    "files": {
+      "tokenizer.json": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+      "tokenizer_config.json": "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27"
+    }
+  },
+  "oss": {
+    "repository": "openai/gpt-oss-20b",
+    "revision": "7db32be97f162e6927972a7401b64c202ef65dab",
+    "files": {
+      "tokenizer.json": "0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3",
+      "tokenizer_config.json": "9279e942392b742d633c7adbb89ebe002c98399db8926a7af5125c726f404070"
+    }
+  }
+}

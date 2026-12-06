@@ -25,6 +25,9 @@ import type { AppContainer } from '../../container';
 import { createContainer } from '../../container';
 import { env } from '../../config/env';
 import { attachTrafficGuard } from './traffic-guard';
+import { extractStoriesFromGraphQL, parseFacebookJson, extractEmbeddedFacebookJson, extractStructuredStoryPhotos, storyPostIdentities, storyPostPermalinks, storyNumericPostIds, storiesMatchFacebookPost, mergeStoryPhotoEvidence, type StoryPhotoEvidence } from './facebook-story-media';
+export { extractStoriesFromGraphQL } from './facebook-story-media';
+import { facebookPostIdentity } from './facebook-og-media-refresh';
 import {
   FB_SESSION_PATH,
   acquireFacebookRuntimeLock,
@@ -55,10 +58,11 @@ import {
   type LLMExtractedListing,
 } from './extractor';
 import { cleanPhotoUrls, extractDirectContacts, formatDomesticPhone } from './normalizer';
+import type { ListingExtractionObserver, ListingRetryObserver } from './canonical-listing-extractor';
 import { isNonRealEstateSpam } from './spam-detector';
 import { findCanonicalLocation } from '../../config/locations';
 import { submitFacebookListings, flushConfiguredFacebookOutbox } from './facebook-outbox';
-import { captureFacebookPostMedia, selectMediaCaptureRequests, type MediaCaptureRequest } from './facebook-gallery-media';
+import { automaticMediaCaptureRequest, captureFacebookPostMedia, selectMediaCaptureRequests, type MediaCaptureRequest } from './facebook-gallery-media';
 import { flushFacebookMediaOutbox, queueFacebookMedia } from './facebook-media-outbox';
 import { installLegacyPropertiesWriteGuard } from '../../database/legacy-write-guard';
 import { resolvePropertyMapFromText } from './source-map-location';
@@ -77,10 +81,10 @@ export interface ScraperState {
   lastCycleAt?: string;
 }
 
-export function loadScraperState(): ScraperState {
+export function loadScraperState(statePath = SCRAPER_STATE_PATH): ScraperState {
   try {
-    if (fs.existsSync(SCRAPER_STATE_PATH)) {
-      const data = JSON.parse(fs.readFileSync(SCRAPER_STATE_PATH, 'utf-8'));
+    if (fs.existsSync(statePath)) {
+      const data = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
       if (typeof data.fbGroupCursor === 'number') {
         return data;
       }
@@ -91,13 +95,13 @@ export function loadScraperState(): ScraperState {
   return { fbGroupCursor: 0 };
 }
 
-export function saveScraperState(state: ScraperState): void {
+export function saveScraperState(state: ScraperState, statePath = SCRAPER_STATE_PATH): void {
   try {
-    const dir = path.dirname(SCRAPER_STATE_PATH);
+    const dir = path.dirname(statePath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    fs.writeFileSync(SCRAPER_STATE_PATH, JSON.stringify(state, null, 2), 'utf-8');
+    fs.writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf-8');
   } catch (err) {
     console.warn('⚠️ Failed to save scraper_state.json:', err);
   }
@@ -106,9 +110,10 @@ export function saveScraperState(state: ScraperState): void {
 export function getNextGroupBatch(
   allTargets: readonly FBGroupTarget[],
   batchSize: number = env.FB_GROUPS_PER_CYCLE ?? 5,
+  statePath = SCRAPER_STATE_PATH,
 ): { batch: FBGroupTarget[]; nextCursor: number } {
   if (allTargets.length === 0) return { batch: [], nextCursor: 0 };
-  const state = loadScraperState();
+  const state = loadScraperState(statePath);
   const cursor = ((state.fbGroupCursor % allTargets.length) + allTargets.length) % allTargets.length;
   const batch: FBGroupTarget[] = [];
 
@@ -122,7 +127,7 @@ export function getNextGroupBatch(
   saveScraperState({
     fbGroupCursor: nextCursor,
     lastCycleAt: new Date().toISOString(),
-  });
+  }, statePath);
 
   return { batch, nextCursor };
 }
@@ -523,13 +528,24 @@ export interface FbGraphQLStoryNode {
         attachments?: Array<{
           styles?: {
             attachment?: {
+              target?: {
+                __typename?: string;
+                id?: string;
+                product_item?: { id?: string };
+              };
               media?: {
+                __typename?: string;
+                id?: string;
                 photo_image?: { uri?: string };
                 image?: { uri?: string };
               };
               all_subattachments?: {
+                count?: number;
+                page_info?: { has_next_page?: boolean };
                 nodes?: Array<{
                   media?: {
+                    __typename?: string;
+                    id?: string;
                     image?: { uri?: string };
                     photo_image?: { uri?: string };
                   };
@@ -583,6 +599,7 @@ export interface ParsedFbGraphQLPost {
   text: string;
   postUrl: string;
   photos: string[];
+  photoEvidence?: StoryPhotoEvidence;
   rawDate?: string;
   /** Structured "Sell"-format attachment fields when present in the story. */
   commerce?: { priceText: string; locationText: string };
@@ -593,42 +610,7 @@ export interface ParsedFbGraphQLPost {
 /**
  * Recursively traverses any nested GraphQL response object to discover all Story nodes.
  */
-export function extractStoriesFromGraphQL(root: unknown): FbGraphQLStoryNode[] {
-  const stories: FbGraphQLStoryNode[] = [];
-  const visited = new Set<unknown>();
 
-  function walk(curr: unknown): void {
-    if (!curr || typeof curr !== 'object' || visited.has(curr)) return;
-    visited.add(curr);
-
-    if (Array.isArray(curr)) {
-      for (const item of curr) walk(item);
-      return;
-    }
-
-    const obj = curr as Record<string, unknown>;
-
-    // Check if current object represents a top-level Story node
-    const isStory =
-      (obj.__typename === 'Story' && (obj.id != null || obj.post_id != null || obj.comet_sections != null)) ||
-      (obj.comet_sections != null && typeof obj.comet_sections === 'object');
-
-    if (isStory) {
-      stories.push(obj as FbGraphQLStoryNode);
-      // A Story's internal comet_sections contain child story fragments of the same post.
-      // Avoid recursing deeper inside this story node for other stories.
-      return;
-    }
-
-    // Traverse children
-    for (const val of Object.values(obj)) {
-      walk(val);
-    }
-  }
-
-  walk(root);
-  return stories;
-}
 
 function cleanFbText(rawText: string): string {
   if (!rawText) return '';
@@ -703,60 +685,7 @@ export function extractTextFromStory(node: FbGraphQLStoryNode): string {
  * Extracts high-resolution direct photo URLs from a Story node.
  */
 export function extractPhotosFromStory(node: FbGraphQLStoryNode): string[] {
-  const photos: string[] = [];
-
-  function addUrl(uri?: string): void {
-    if (!uri || typeof uri !== 'string') return;
-    const isPhoto = uri.includes('fbcdn') || uri.includes('scontent');
-    const isNoise =
-      uri.includes('emoji') ||
-      uri.includes('profile') ||
-      uri.includes('rsrc.php') ||
-      uri.includes('static.xx.fbcdn.net') ||
-      uri.includes('lookaside');
-
-    if (isPhoto && !isNoise && !photos.includes(uri)) {
-      photos.push(uri);
-    }
-  }
-
-  // 1. Check known attachment layouts
-  const attachments = node.comet_sections?.content?.story?.attachments;
-  if (Array.isArray(attachments)) {
-    for (const att of attachments) {
-      const media = att.styles?.attachment?.media;
-      addUrl(media?.photo_image?.uri);
-      addUrl(media?.image?.uri);
-
-      // Subattachments (multi-photo albums)
-      const subNodes = att.styles?.attachment?.all_subattachments?.nodes;
-      if (Array.isArray(subNodes)) {
-        for (const sub of subNodes) {
-          addUrl(sub.media?.photo_image?.uri);
-          addUrl(sub.media?.image?.uri);
-        }
-      }
-    }
-  }
-
-  // 2. Recursive fallback to capture image URIs anywhere in the story
-  function findUris(curr: unknown): void {
-    if (!curr || typeof curr !== 'object') return;
-    if (Array.isArray(curr)) {
-      for (const item of curr) findUris(item);
-      return;
-    }
-    const o = curr as Record<string, unknown>;
-    if (typeof o.uri === 'string') addUrl(o.uri);
-    if (typeof o.url === 'string') addUrl(o.url);
-
-    for (const val of Object.values(o)) {
-      findUris(val);
-    }
-  }
-
-  findUris(node);
-  return photos;
+  return extractStructuredStoryPhotos(node).photos.map(photo => photo.sourceUrl);
 }
 
 /**
@@ -831,39 +760,37 @@ export function extractPostsFromFbGraphQL(
   json: unknown,
   targetGroupUrl: string,
 ): ParsedFbGraphQLPost[] {
-  const stories = extractStoriesFromGraphQL(json);
+  const group = facebookPostIdentity(targetGroupUrl.split('?')[0]!.replace(/\/$/, '') + '/posts/1/');
+  if (!group) return [];
+  const grouped = new Map<string, FbGraphQLStoryNode[]>();
+  for (const story of extractStoriesFromGraphQL(json)) {
+    const stablePostId = storyNumericPostIds(story)[0];
+    const postId = stablePostId ?? storyPostIdentities(story)[0]?.postId;
+    if (!postId) continue;
+    const fragments = grouped.get(postId) ?? [];
+    fragments.push(story);
+    grouped.set(postId, fragments);
+  }
   const results: ParsedFbGraphQLPost[] = [];
-  const seenKeys = new Set<string>();
-
-  for (const story of stories) {
-    const text = extractTextFromStory(story);
-    // Ignore posts with insufficient text for a real estate listing
-    if (text.length < 25) continue;
-
-    const postUrl = extractUrlFromStory(story, targetGroupUrl);
-    const photos = extractPhotosFromStory(story);
-    const rawDate = extractDateFromStory(story);
-
-    const postId = story.post_id || story.id;
-    const stablePostId = [story.post_id, story.id]
-      .map((value) => typeof value === 'string' ? value.trim() : '')
-      .find((value) => /^\d+$/.test(value));
-    const dedupKey = postId || postUrl || text.slice(0, 50);
-
-    if (seenKeys.has(dedupKey)) continue;
-    seenKeys.add(dedupKey);
-
+  for (const [postId, fragments] of grouped) {
+    if (!storiesMatchFacebookPost(fragments, { groupId: group.groupId, postId })) continue;
+    const textStory = fragments.find(story => extractTextFromStory(story).length >= 25);
+    if (!textStory) continue;
+    const photoEvidence = mergeStoryPhotoEvidence(fragments);
+    const textPostId = storyNumericPostIds(textStory)[0];
+    const stablePostId = textPostId ?? fragments.flatMap(storyNumericPostIds)[0];
+    const verifiedPermalink = !textPostId && stablePostId ? fragments.flatMap(storyPostPermalinks)[0] : undefined;
     results.push({
-      id: postId,
+      id: stablePostId ?? textStory.post_id ?? textStory.id,
       facebookPostId: stablePostId,
-      text,
-      postUrl,
-      photos,
-      rawDate,
-      commerce: extractCommerceAttachment(story) ?? undefined,
+      text: extractTextFromStory(textStory),
+      postUrl: verifiedPermalink ? cleanFacebookUrl(verifiedPermalink) : extractUrlFromStory(textStory, targetGroupUrl),
+      photos: photoEvidence.status === 'invalid' ? [] : photoEvidence.photos.map(photo => photo.sourceUrl),
+      photoEvidence,
+      rawDate: extractDateFromStory(textStory),
+      commerce: extractCommerceAttachment(textStory) ?? undefined,
     });
   }
-
   return results;
 }
 
@@ -898,32 +825,17 @@ async function collectGroupFeedPosts(
     maxScrolls: number,
 ): Promise<ParsedFbGraphQLPost[]> {
     const page = await context.newPage();
-    const interceptedPosts: ParsedFbGraphQLPost[] = [];
-    const seenPostIds = new Set<string>();
+    const fragments: FbGraphQLStoryNode[] = [];
+    function acceptJson(json: unknown): void {
+        fragments.push(...extractStoriesFromGraphQL(json));
+    }
 
     page.on('response', async (resp) => {
-        const url = resp.url();
-        if (!url.includes('/api/graphql')) return;
+        if (!resp.url().includes('/api/graphql')) return;
         try {
-            const bodyText = await resp.text();
-            const lines = bodyText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-            for (const line of lines) {
-                try {
-                    const cleanLine = line.replace(/^for\s*\(\s*;\s*\);/, '');
-                    const json = JSON.parse(cleanLine);
-                    const posts = extractPostsFromFbGraphQL(json, target.url);
-                    for (const post of posts) {
-                        const key = post.id || post.postUrl || post.text.slice(0, 40);
-                        if (seenPostIds.has(key)) continue;
-                        seenPostIds.add(key);
-                        interceptedPosts.push(post);
-                    }
-                } catch {
-                    // non-JSON line inside a GraphQL batch — skip
-                }
-            }
+            for (const json of parseFacebookJson(await resp.text())) acceptJson(json);
         } catch {
-            // body unavailable (aborted/navigated away) — skip
+            // Body unavailable (aborted/navigated away).
         }
     });
 
@@ -937,6 +849,8 @@ async function collectGroupFeedPosts(
         if (challengeReason) {
             throw new FacebookSessionExpiredError(`${challengeReason}: ${currentUrl}`);
         }
+
+        for (const json of extractEmbeddedFacebookJson(await page.content())) acceptJson(json);
 
         const closeButtons = page.locator(
             'div[role="dialog"] div[role="button"][aria-label="Close"], [aria-label="Decline optional cookies"], [data-testid="cookie-policy-manage-dialog-accept-button"]',
@@ -958,7 +872,7 @@ async function collectGroupFeedPosts(
 
         // Let in-flight response handlers finish reading the last bodies.
         await page.waitForTimeout(1200);
-        return interceptedPosts;
+        return extractPostsFromFbGraphQL(fragments, target.url);
     } finally {
         await page.close().catch(() => {});
     }
@@ -966,6 +880,7 @@ async function collectGroupFeedPosts(
 
 export interface ScrapeGroupResult {
   listings: RawListing[];
+  automaticMediaRequests?: MediaCaptureRequest[];
   wireBytes: number;
   cachedHits: number;
   networkHits: number;
@@ -987,6 +902,7 @@ export async function scrapeFacebookGroup(
   maxPosts = 10,
   _container?: AppContainer,
   maxScrolls = 3,
+  mediaPilot = false,
 ): Promise<ScrapeGroupResult> {
     const groupId = target.url.match(/groups\/([^/?]+)/)?.[1] || "unknown";
     const state = loadGroupState(groupId);
@@ -1026,15 +942,26 @@ export async function scrapeFacebookGroup(
         photos: p.photos ?? [],
         commerce: p.commerce,
     }));
-    const llmResults = await batchExtractFbPosts(fetched);
+    const llmResults = env.FB_INGEST_URL ? new Map<number, LLMExtractedListing>() : await batchExtractFbPosts(fetched);
 
     const listings: RawListing[] = [];
+    const automaticMediaRequests: MediaCaptureRequest[] = [];
     const processedIds: string[] = [];
     for (let i = 0; i < batch.length; i++) {
         const post = batch[i]!;
         const precomputedLlm = llmResults.has(i) ? llmResults.get(i)! : null;
         try {
-            const listing = await parseFacebookPostText(
+            const listing = precomputedLlm === null && !isNonRealEstateSpam(post.text.slice(0, 100), post.text).isSpam
+                ? {
+                    raw_text: post.text, city: target.city,
+                    source_url: cleanFacebookUrl(post.postUrl), url: cleanFacebookUrl(post.postUrl),
+                    facebook_post_id: post.facebookPostId, photos: cleanPhotoUrls(post.photos ?? []),
+                    posted_at: parseFacebookRelativeDate(post.rawDate),
+                    price_hint: post.commerce ? parseFormattedPrice(post.commerce.priceText)?.amount : undefined,
+                    price_hint_currency: post.commerce ? parseFormattedPrice(post.commerce.priceText)?.currency : undefined,
+                    commerce_location: post.commerce?.locationText,
+                    review_status: "pending" as const, review_reason: "LLM extraction unavailable",
+                } : await parseFacebookPostText(
                 post.text,
                 target,
                 post.postUrl,
@@ -1044,7 +971,16 @@ export async function scrapeFacebookGroup(
                 post.commerce,
                 post.facebookPostId,
             );
-            if (listing) listings.push(listing);
+            if (listing) {
+                listings.push(listing);
+                const request = automaticMediaCaptureRequest(post.postUrl, post.facebookPostId, post.photoEvidence);
+                if (request) automaticMediaRequests.push(request);
+                if (mediaPilot) {
+                    const identity = facebookPostIdentity(post.postUrl);
+                    const evidence = post.photoEvidence;
+                    console.log(`   📷 Feed media: post=${identity?.postId ?? 'unresolved'}, matchingNumericId=${Boolean(identity && identity.postId === post.facebookPostId)}, status=${evidence?.status ?? 'missing'}, declared=${evidence?.declaredCount ?? 0}, observed=${evidence?.photos.length ?? 0}, eligible=${Boolean(request)}`);
+                }
+            }
             const postId = post.id ?? post.postUrl;
             if (postId) processedIds.push(postId);
         } catch (err: unknown) {
@@ -1054,6 +990,7 @@ export async function scrapeFacebookGroup(
 
     return {
         listings,
+        automaticMediaRequests,
         wireBytes: 0,
         cachedHits: 0,
         networkHits: intercepted.length,
@@ -1074,7 +1011,7 @@ const FB_LLM_BATCH_SIZE = 6;
  * (via `parseFacebookPostText`'s existing regex fallbacks) rather than firing
  * an extra single-post LLM call.
  */
-export async function batchExtractFbPosts(fetched: FetchedFbPost[]): Promise<Map<number, LLMExtractedListing>> {
+export async function batchExtractFbPosts(fetched: FetchedFbPost[], onAttempt?: ListingExtractionObserver, onRetry?: ListingRetryObserver): Promise<Map<number, LLMExtractedListing>> {
   const results = new Map<number, LLMExtractedListing>();
   if (fetched.length === 0) return results;
 
@@ -1096,7 +1033,7 @@ export async function batchExtractFbPosts(fetched: FetchedFbPost[]): Promise<Map
       `   🚀 [AI Batch ${Math.floor(i / FB_LLM_BATCH_SIZE) + 1}/${Math.ceil(candidateIndices.length / FB_LLM_BATCH_SIZE)}] Rewriting ${batchInput.length} posts with Gemini...`,
     );
     try {
-      const batchResult = await extractListingsBatchWithLLM(batchInput, `Source: Facebook group post. Only free-form author text is available; no required platform form fields can corroborate bedrooms, baths, price or facilities. Derive each value from the post itself. If several offers are advertised together, do not combine their attributes into one fictitious unit.`);
+      const batchResult = await extractListingsBatchWithLLM(batchInput, `Source: Facebook group post. Only free-form author text is available; no required platform form fields can corroborate bedrooms, baths, price or facilities. Derive each value from the post itself. If several offers are advertised together, do not combine their attributes into one fictitious unit.`, onAttempt, onRetry);
       for (const [id, llm] of batchResult) {
         results.set(Number(id), llm);
       }
@@ -1411,6 +1348,8 @@ export async function runFacebookScraper(
     maxScrollsPerGroup?: number;
     /** Opt-in only; each expected count must be verified from the source post. */
     mediaCaptureRequests?: MediaCaptureRequest[];
+    /** Bounded opt-in pilot: one group, up to five new posts and three gallery attempts. */
+    automaticMediaPilot?: boolean;
   } = {},
 ): Promise<{
   totalScraped: number;
@@ -1426,9 +1365,19 @@ export async function runFacebookScraper(
 
   const remoteMode = Boolean(env.FB_INGEST_URL);
   const mediaUploadUrl = env.FB_INGEST_URL?.replace(/\/ingest\/?$/, '/media');
-  if (options.mediaCaptureRequests?.length && (!remoteMode || !mediaUploadUrl
+  if ((options.mediaCaptureRequests?.length || options.automaticMediaPilot) && (!remoteMode || !mediaUploadUrl
     || mediaUploadUrl === env.FB_INGEST_URL)) {
-    throw new Error('Explicit media capture requires a configured Facebook media upload endpoint');
+    throw new Error('Media capture requires a configured Facebook media upload endpoint');
+  }
+  if (options.automaticMediaPilot) {
+    if (options.targets?.length !== 1 || options.maxScrollsPerGroup !== 1 || options.mediaCaptureRequests?.length) {
+      throw new Error('Automatic media pilot requires exactly one group, one scroll and no manual capture requests');
+    }
+    for (const directory of [path.resolve('data/fb_outbox'), FB_MEDIA_OUTBOX_DIR]) {
+      if (fs.existsSync(directory) && fs.readdirSync(directory).some(file => file.endsWith('.json'))) {
+        throw new Error('Automatic media pilot requires empty ingestion and media outboxes');
+      }
+    }
   }
   // On the Mac remote-mode owns only pinned browser/session files and its durable outbox.
   // The VPS API is the sole canonical database writer.
@@ -1505,32 +1454,51 @@ export async function runFacebookScraper(
       const target = targets[i]!;
 
       try {
-        const groupResult = await scrapeFacebookGroup(context, target, 10, container, maxScrolls);
+        const groupResult = await scrapeFacebookGroup(context, target, options.automaticMediaPilot ? 5 : 10, container, maxScrolls, options.automaticMediaPilot);
         const listings = groupResult.listings;
         totalWireBytes += groupResult.wireBytes;
         totalScraped += listings.length;
 
         console.log(`\n📥 Ingesting ${listings.length} listings from [${target.name}]...`);
 
+        const acknowledgedNewListings: RawListing[] = [];
         const result = await submitFacebookListings(
           container, target, listings,
           () => { if (groupResult.progress) commitFacebookGroupProgress(groupResult.progress); },
+          options.automaticMediaPilot ? listing => { acknowledgedNewListings.push(listing); } : undefined,
         );
         totalInserted += result.newSourceItems;
         totalDuplicates += result.unchangedSourceItems;
         totalErrors += result.errors.length;
         console.log(`  📥 Canonical: new=${result.newSourceItems}, changed=${result.updatedSourceItems}, unchanged=${result.unchangedSourceItems}, errors=${result.errors.length}`);
-        if (result.errors.length === 0 && options.mediaCaptureRequests?.length && mediaUploadUrl) {
-          for (const request of selectMediaCaptureRequests(listings, options.mediaCaptureRequests)) {
+        const eligibleRequests = options.automaticMediaPilot
+          ? selectMediaCaptureRequests(acknowledgedNewListings, groupResult.automaticMediaRequests ?? [])
+          : selectMediaCaptureRequests(listings, options.mediaCaptureRequests ?? []);
+        const requests = options.automaticMediaPilot ? eligibleRequests.slice(0, 3) : eligibleRequests;
+        let uploadedGalleries = 0;
+        let uploadedPhotos = 0;
+        let uploadedBytes = 0;
+        let attempts = 0;
+        if (result.errors.length === 0 && requests.length && mediaUploadUrl) {
+          for (const request of requests) {
+            attempts++;
             const mediaPage = await context.newPage();
             try {
               await attachTrafficGuard(mediaPage);
-              const mediaBatch = await captureFacebookPostMedia(mediaPage, request.postUrl, request.expectedCount);
+              const mediaBatch = await captureFacebookPostMedia(mediaPage, request.postUrl, request.expectedCount, fetch, false, groupResult.progress?.groupId, request.expectedPhotoIds, request.marketplace);
               const challenge = await detectFacebookChallenge(mediaPage);
               if (challenge) throw new FacebookSessionExpiredError(challenge);
-              if (!mediaBatch) continue;
+              if (!mediaBatch) {
+                console.warn(`⚠️ Media skipped: ${request.postUrl} (no complete matching gallery)`);
+                continue;
+              }
               queueFacebookMedia(FB_MEDIA_OUTBOX_DIR, mediaBatch);
               await flushFacebookMediaOutbox(FB_MEDIA_OUTBOX_DIR, mediaUploadUrl, env.FB_INGEST_TOKEN!);
+              uploadedGalleries++;
+              uploadedPhotos += mediaBatch.photos.length;
+              const bytes = mediaBatch.photos.reduce((sum, photo) => sum + Buffer.from(photo.fullBase64, 'base64').length + Buffer.from(photo.thumbBase64, 'base64').length, 0);
+              uploadedBytes += bytes;
+              console.log(`📷 Media acknowledged: ${request.postUrl}, ${mediaBatch.photos.length} photos, ${bytes} bytes`);
             } catch (error) {
               if (error instanceof FacebookSessionExpiredError) throw error;
               console.warn('⚠️ Source-bound Facebook media capture remains incomplete:', error);
@@ -1538,6 +1506,9 @@ export async function runFacebookScraper(
               await mediaPage.close().catch(() => {});
             }
           }
+        }
+        if (options.automaticMediaPilot) {
+          console.log(`📷 Automatic media pilot: new=${acknowledgedNewListings.length}, eligible=${eligibleRequests.length}, attempted=${attempts}, uploaded=${uploadedGalleries}, photos=${uploadedPhotos}, bytes=${uploadedBytes}`);
         }
       } catch (err: unknown) {
         if (err instanceof FacebookSessionExpiredError) {
@@ -1609,10 +1580,14 @@ export async function runFacebookScraper(
 if (require.main === module) {
   const smokeMode = process.argv.includes('--smoke');
   const freshnessMode = process.argv.includes('--freshness');
+  const automaticMediaPilot = process.argv.includes('--media-pilot');
+  if (automaticMediaPilot && (!smokeMode || freshnessMode)) {
+    throw new Error('--media-pilot requires --smoke and cannot be used with --freshness');
+  }
   const groupArg = process.argv.find((arg) => arg.startsWith('--group='));
   const groupIndex = Math.max(0, Number.parseInt(groupArg?.split('=')[1] ?? '0', 10) || 0);
   const options = smokeMode
-    ? { targets: FB_GROUP_TARGETS[groupIndex] ? [FB_GROUP_TARGETS[groupIndex]] : [FB_GROUP_TARGETS[0]!], maxScrollsPerGroup: 1 }
+    ? { targets: FB_GROUP_TARGETS[groupIndex] ? [FB_GROUP_TARGETS[groupIndex]] : [FB_GROUP_TARGETS[0]!], maxScrollsPerGroup: 1, automaticMediaPilot }
     : undefined;
   const runner = freshnessMode
     ? runFacebookFreshnessSweep(undefined, {
@@ -1621,10 +1596,10 @@ if (require.main === module) {
           process.argv.find((a) => a.startsWith('--freshness-limit='))?.split('=')[1] ?? '',
           10,
         ) || undefined,
-      }).then(() => undefined)
+      })
     : runFacebookScraper(undefined, options);
   runner
-    .then(() => process.exit(0))
+    .then((result) => process.exit(result.errors > 0 ? 1 : 0))
     .catch((err) => {
       console.error('💥 Fatal:', err);
       process.exit(1);

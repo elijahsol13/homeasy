@@ -1211,6 +1211,92 @@ CREATE TABLE hosted_media_gallery_photos (
 CREATE INDEX idx_hosted_gallery_photo_full ON hosted_media_gallery_photos(full_hash);
 CREATE INDEX idx_hosted_gallery_photo_thumb ON hosted_media_gallery_photos(thumb_hash);
 `,
+  // ── v60: persistent retry schedule for saved source versions ───────────────
+  `CREATE TABLE IF NOT EXISTS saved_listing_retries (
+    source_item_id INTEGER PRIMARY KEY REFERENCES source_items(id) ON DELETE CASCADE,
+    content_hash TEXT, media_hash TEXT, attempts INTEGER NOT NULL,
+    next_attempt_at INTEGER NOT NULL, terminal INTEGER NOT NULL DEFAULT 0
+  );`,
+  // ── v61: attribute retry inference to its exact claimed source input ───────
+  `ALTER TABLE ai_processing_results ADD COLUMN input_version_hash TEXT;
+   CREATE UNIQUE INDEX idx_ai_retry_attempt_unique
+     ON ai_processing_results(source_item_id,stage,call_id,attempt_index)
+     WHERE input_version_hash IS NOT NULL;`,
+  // ── v62: durable saved extraction and ownership of its application ──────────
+  `ALTER TABLE saved_listing_retries ADD COLUMN claim_token TEXT;
+   ALTER TABLE saved_listing_retries ADD COLUMN processing_run_id INTEGER REFERENCES processing_runs(id);
+   ALTER TABLE saved_listing_retries ADD COLUMN pending_input_hash TEXT;
+   ALTER TABLE saved_listing_retries ADD COLUMN pending_result_json TEXT;`,
+  // ── v63: preserve retry attempt evidence if its telemetry write fails ──────────
+  `CREATE TABLE saved_listing_retry_attempt_journal (
+    id INTEGER PRIMARY KEY,
+    source_item_id INTEGER NOT NULL REFERENCES source_items(id) ON DELETE CASCADE,
+    processing_run_id INTEGER NOT NULL REFERENCES processing_runs(id),
+    input_version_hash TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    call_id TEXT NOT NULL,
+    attempt_index INTEGER NOT NULL,
+    attempt_json TEXT NOT NULL,
+    UNIQUE(source_item_id,stage,call_id,attempt_index)
+  );`,
+  // ── v64: distinguish accepted input changes from stable source hashes ──────
+  `ALTER TABLE source_items ADD COLUMN retry_input_revision INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE saved_listing_retries ADD COLUMN input_revision INTEGER NOT NULL DEFAULT 0;
+   CREATE TRIGGER source_items_retry_input_revision
+     AFTER UPDATE OF content_hash, media_hash, raw_text, raw_payload_json ON source_items
+     WHEN OLD.content_hash IS NOT NEW.content_hash OR OLD.media_hash IS NOT NEW.media_hash
+       OR OLD.raw_text IS NOT NEW.raw_text OR OLD.raw_payload_json IS NOT NEW.raw_payload_json
+     BEGIN
+       UPDATE source_items SET retry_input_revision=OLD.retry_input_revision+1 WHERE id=NEW.id;
+     END;`,
+  // ── v65: source acquisition attribution and durable weekly reports ─────────
+  `CREATE TABLE source_acquisition_observations (
+    id INTEGER PRIMARY KEY,
+    run_id INTEGER NOT NULL,
+    acquisition_run_key TEXT NOT NULL,
+    source_item_id INTEGER NOT NULL,
+    source_registry_id INTEGER NOT NULL,
+    method TEXT NOT NULL CHECK(method IN ('BRIGHTDATA','KHMER24_SCRAPER')),
+    observed_at_ms INTEGER NOT NULL,
+    input_revision INTEGER NOT NULL,
+    resolved_input_revision INTEGER,
+    classification TEXT NOT NULL,
+    source_change TEXT NOT NULL CHECK(source_change IN ('new','updated','unchanged')),
+    UNIQUE(method,acquisition_run_key,source_item_id)
+  ) STRICT;
+  CREATE INDEX idx_acquisition_week ON source_acquisition_observations(observed_at_ms,method);
+  CREATE INDEX idx_acquisition_run ON source_acquisition_observations(run_id);
+  CREATE INDEX idx_acquisition_source_revision ON source_acquisition_observations(source_item_id,input_revision);
+  CREATE TABLE source_acquisition_bindings (
+    observation_id INTEGER NOT NULL REFERENCES source_acquisition_observations(id) ON DELETE CASCADE,
+    entity_type TEXT NOT NULL CHECK(entity_type IN ('property','listing','demand')),
+    entity_id INTEGER NOT NULL,
+    created_in_run INTEGER NOT NULL CHECK(created_in_run IN (0,1)),
+    PRIMARY KEY(observation_id,entity_type,entity_id)
+  ) STRICT;
+  CREATE UNIQUE INDEX idx_acquisition_entity_creation ON source_acquisition_bindings(entity_type,entity_id) WHERE created_in_run=1;
+  CREATE TABLE weekly_source_report_rollout (
+    id INTEGER PRIMARY KEY CHECK(id=1), activated_at_ms INTEGER,
+    observation_coverage_ms INTEGER NOT NULL
+  ) STRICT;
+  INSERT INTO weekly_source_report_rollout VALUES(1,NULL,unixepoch()*1000);
+  CREATE TABLE weekly_source_reports (
+    deadline_ms INTEGER PRIMARY KEY, body TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE weekly_source_report_deliveries (
+    deadline_ms INTEGER NOT NULL REFERENCES weekly_source_reports(deadline_ms) ON DELETE CASCADE,
+    recipient INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','sending','sent','failed','uncertain')),
+    attempts INTEGER NOT NULL DEFAULT 0, next_attempt_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(deadline_ms,recipient)
+  ) STRICT;`,
+  // ── v66: preserve the actual acceptance and attribution cutoff ────────────
+  `ALTER TABLE source_acquisition_observations ADD COLUMN accepted_at_ms INTEGER;
+   ALTER TABLE source_acquisition_observations ADD COLUMN resolved_at_ms INTEGER;
+   ALTER TABLE source_acquisition_bindings ADD COLUMN bound_at_ms INTEGER;
+   CREATE INDEX idx_acquisition_acceptance ON source_acquisition_observations(accepted_at_ms,method);
+   CREATE INDEX idx_acquisition_resolution_pending ON source_acquisition_observations(resolved_at_ms) WHERE resolved_at_ms=-1;
+   CREATE INDEX idx_acquisition_binding_pending ON source_acquisition_bindings(bound_at_ms) WHERE bound_at_ms=-1;
+   UPDATE weekly_source_report_rollout SET observation_coverage_ms=MAX(observation_coverage_ms,CAST(unixepoch('subsec')*1000 AS INTEGER)) WHERE id=1;`,
 ];
 
 /**

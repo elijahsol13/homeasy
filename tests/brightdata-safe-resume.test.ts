@@ -49,12 +49,13 @@ describe('paid Bright Data resume safeguards', () => {
     expect([...allocation.values()].reduce((sum, cap) => sum + cap, 334)).toBe(1000);
   });
 
-  test('resumes all 16 groups using the existing 334 posts and exactly 666 new request slots', async () => {
+  test('blocks the legacy paid resume before any POST without current quota proof', async () => {
     const store = new BrightDataJobStore(path.join(dir, 'control.sqlite'));
     const original = store.enqueue(buildBrightDataPlan('top3', 1000, new Date('2026-11-08T18:00:00Z')), 1, 1, 'paid-original');
     store.claimNext();
     store.recoverInterrupted();
     const job = store.resumeReviewed(original.id, original.runId);
+    store.claimNext();
     store.close();
     const rawKey = `${first.name.replace(/[^a-z0-9]/gi, '_').slice(0, 50)}_${crypto.createHash('sha256').update(first.url).digest('hex').slice(0, 10)}`;
     await fs.writeFile(path.join(dir, `${job.runId}_${rawKey}_raw.json`), JSON.stringify({
@@ -89,16 +90,9 @@ describe('paid Bright Data resume safeguards', () => {
       }) as typeof fetch;
       let run: typeof import('../scripts/brightdata-batch-test').runBrightDataBatch;
       jest.isolateModules(() => { run = require('../scripts/brightdata-batch-test').runBrightDataBatch; });
-      await run!();
-
-      expect(requests.map((row) => row.url)).toEqual(ordered.slice(1).map((group) => group.url));
-      expect(requests.map((row) => row.limit)).toEqual([...Array(6).fill(45), ...Array(9).fill(44)]);
-      const plan = JSON.parse(await fs.readFile(path.join(dir, `${job.runId}_resume_plan.json`), 'utf8'));
-      expect(plan.groups.map((group: { cap: number }) => group.cap)).toEqual([334, ...Array(6).fill(45), ...Array(9).fill(44)]);
-      expect(plan.maxExpectedRecords).toBe(1000);
-      const summary = JSON.parse(await fs.readFile(path.join(dir, `${job.runId}_summary.json`), 'utf8'));
-      expect(summary).toMatchObject({ totalGroups: 16, groupsAttempted: 16, recordsReceived: 1000, stopReason: null });
-      expect((await fs.readdir(dir)).filter((filename) => filename.endsWith('_raw.json'))).toHaveLength(16);
+      await expect(run!()).rejects.toThrow(/proof/i);
+      expect(requests).toHaveLength(0);
+      expect((await fs.readdir(dir)).filter((filename) => filename.endsWith('_raw.json'))).toHaveLength(1);
     } finally {
       global.fetch = originalFetch;
       process.argv = originalArgv;
@@ -120,6 +114,8 @@ describe('paid Bright Data resume safeguards', () => {
 
   test.each([
     [{ request: { ...request, limit_per_input: 0 } }, /group\/dates\/limit/],
+    [{ request: { ...request, input: [{ ...request.input[0], num_of_posts: 999 }] } }, /group\/dates\/limit/],
+    [{ request: { ...request, input: [{ ...request.input[0], user_to_not_include: ['unexpected'] }] } }, /group\/dates\/limit/],
     [{ request: { ...request, input: [{ ...request.input[0], start_date: '2026-10-25' }] } }, /group\/dates\/limit/],
     [{ status: 202, records: undefined, response: { snapshot_id: 'pending' } }, /unresolved/],
     [{ state: 'request_prepared', status: null, records: undefined }, /not confirmed/],

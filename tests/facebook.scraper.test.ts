@@ -14,10 +14,11 @@ import {
   getNextGroupBatch,
   loadScraperState,
   saveScraperState,
-  SCRAPER_STATE_PATH,
   BROWSER_CACHE_DIR,
 } from '../src/modules/parser/facebook.scraper';
 import fs from 'fs';
+import os from 'node:os';
+import path from 'node:path';
 import { RawListingSchema } from '../src/modules/parser/schemas';
 
 jest.mock('../src/modules/parser/extractor', () => {
@@ -231,14 +232,18 @@ describe('Facebook Scraper', () => {
                 styles: {
                   attachment: {
                     media: {
+                      __typename: 'Photo', id: '111',
                       photo_image: {
                         uri: 'https://scontent.fpnh1-1.fna.fbcdn.net/v/t39.30808-6/photo1.jpg?stp=dst-jpg',
                       },
                     },
                     all_subattachments: {
+                      count: 2,
                       nodes: [
+                        { media: { __typename: 'Photo', id: '111', image: { uri: 'https://scontent.fpnh1-1.fna.fbcdn.net/v/t39.30808-6/photo1.jpg?stp=dst-jpg' } } },
                         {
                           media: {
+                            __typename: 'Photo', id: '222',
                             image: {
                               uri: 'https://scontent.fpnh1-1.fna.fbcdn.net/v/t39.30808-6/photo2.jpg?stp=dst-jpg',
                             },
@@ -287,7 +292,7 @@ describe('Facebook Scraper', () => {
       expect(text).toBe(original);
     });
 
-    test('extractPhotosFromStory extracts primary and subattachment photo URLs', () => {
+    test('extractPhotosFromStory extracts unique structured album photo URLs', () => {
       const photos = extractPhotosFromStory(sampleStory);
       expect(photos.length).toBe(2);
       expect(photos[0]).toContain('photo1.jpg');
@@ -327,6 +332,48 @@ describe('Facebook Scraper', () => {
       expect(posts[0]!.postUrl).toBe(
         'https://www.facebook.com/groups/siemreaprealestate/posts/9988776655/',
       );
+    });
+
+    test('upgrades a duplicate Story with richer photos for the same permalink', () => {
+      const sparseStory = { ...sampleStory, url: extractUrlFromStory(sampleStory, defaultTarget.url), message: { text: extractTextFromStory(sampleStory) }, comet_sections: undefined };
+      const posts = extractPostsFromFbGraphQL([sparseStory, sampleStory], defaultTarget.url);
+      expect(posts).toHaveLength(1);
+      expect(posts[0]!.photos).toEqual(extractPhotosFromStory(sampleStory));
+    });
+
+    test('excludes foreign group Stories from mixed embedded JSON', () => {
+      const foreign = { ...sampleStory, post_id: '777', url: 'https://www.facebook.com/groups/999/posts/777/', comet_sections: { content: { story: { message: { text: extractTextFromStory(sampleStory) } } } } };
+      expect(extractPostsFromFbGraphQL([foreign, sampleStory], defaultTarget.url).map(p => p.facebookPostId)).toEqual(['9988776655']);
+    });
+
+    test('merges independently attributed media fragments before checking text, across permalink variants', () => {
+      const url = extractUrlFromStory(sampleStory, defaultTarget.url);
+      const sparse = { ...sampleStory, url, message: { text: extractTextFromStory(sampleStory) }, comet_sections: undefined };
+      const rich = structuredClone(sampleStory);
+      rich.url = url.replace('/posts/', '/permalink/');
+      delete rich.comet_sections!.content!.story!.message;
+      for (const fragments of [[sparse, rich], [rich, sparse]]) {
+        const posts = extractPostsFromFbGraphQL(fragments, defaultTarget.url);
+        expect(posts).toHaveLength(1);
+        expect(posts[0]!.photos).toEqual(extractPhotosFromStory(sampleStory));
+      }
+    });
+
+    test('does not choose a gallery arbitrarily when equal-size matching fragments disagree', () => {
+      const conflicting = structuredClone(sampleStory);
+      conflicting.comet_sections!.content!.story!.attachments![0]!.styles!.attachment!.all_subattachments!.nodes![0]!.media!.id = '999';
+      expect(extractPostsFromFbGraphQL([sampleStory, conflicting], defaultTarget.url)[0]!.photos).toEqual([]);
+    });
+
+    test('recovers the numeric identity and permalink from a matching media-only fragment', () => {
+      const textFragment = { ...sampleStory, post_id: undefined, url: 'https://www.facebook.com/share/p/share-token/' };
+      const mediaFragment = structuredClone(sampleStory);
+      delete mediaFragment.comet_sections!.content!.story!.message;
+      const posts = extractPostsFromFbGraphQL([textFragment, mediaFragment], defaultTarget.url);
+      expect(posts).toHaveLength(1);
+      expect(posts[0]!.facebookPostId).toBe('9988776655');
+      expect(posts[0]!.postUrl).toBe(extractUrlFromStory(sampleStory, defaultTarget.url));
+      expect(posts[0]!.photos).toEqual(extractPhotosFromStory(sampleStory));
     });
 
     test('keeps a structured numeric post ID when the feed URL is opaque', () => {
@@ -370,21 +417,23 @@ describe('Facebook Scraper', () => {
   });
 
   describe('Round-Robin Group Batching & State Management', () => {
-    const backupState = fs.existsSync(SCRAPER_STATE_PATH)
-      ? fs.readFileSync(SCRAPER_STATE_PATH, 'utf-8')
-      : null;
+    let fixtureDirectory: string;
+    let statePath: string;
 
-    afterAll(() => {
-      if (backupState !== null) {
-        fs.writeFileSync(SCRAPER_STATE_PATH, backupState, 'utf-8');
-      } else if (fs.existsSync(SCRAPER_STATE_PATH)) {
-        fs.unlinkSync(SCRAPER_STATE_PATH);
-      }
+    beforeEach(() => {
+      fixtureDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'homeasy-fb-state-'));
+      statePath = path.join(fixtureDirectory, 'data', 'scraper_state.json');
+    });
+
+    afterEach(() => {
+      fs.rmSync(fixtureDirectory, { recursive: true, force: true });
     });
 
     test('saveScraperState and loadScraperState correctly persist cursor', () => {
-      saveScraperState({ fbGroupCursor: 42, lastCycleAt: '2026-09-07T12:00:00Z' });
-      const loaded = loadScraperState();
+      expect(loadScraperState(statePath)).toEqual({ fbGroupCursor: 0 });
+      saveScraperState({ fbGroupCursor: 42, lastCycleAt: '2026-09-07T12:00:00Z' }, statePath);
+      expect(fs.existsSync(statePath)).toBe(true);
+      const loaded = loadScraperState(statePath);
       expect(loaded.fbGroupCursor).toBe(42);
       expect(loaded.lastCycleAt).toBe('2026-09-07T12:00:00Z');
     });
@@ -401,22 +450,23 @@ describe('Facebook Scraper', () => {
       ];
 
       // Reset to 0
-      saveScraperState({ fbGroupCursor: 0 });
+      saveScraperState({ fbGroupCursor: 0 }, statePath);
 
       // Cycle 1: batch of 3 (0, 1, 2)
-      const res1 = getNextGroupBatch(mockTargets, 3);
+      const res1 = getNextGroupBatch(mockTargets, 3, statePath);
       expect(res1.batch.map((t) => t.name)).toEqual(['Group 0', 'Group 1', 'Group 2']);
       expect(res1.nextCursor).toBe(3);
 
       // Cycle 2: batch of 3 (3, 4, 5)
-      const res2 = getNextGroupBatch(mockTargets, 3);
+      const res2 = getNextGroupBatch(mockTargets, 3, statePath);
       expect(res2.batch.map((t) => t.name)).toEqual(['Group 3', 'Group 4', 'Group 5']);
       expect(res2.nextCursor).toBe(6);
 
       // Cycle 3: batch of 3 (6, 0, 1) -> wraps around
-      const res3 = getNextGroupBatch(mockTargets, 3);
+      const res3 = getNextGroupBatch(mockTargets, 3, statePath);
       expect(res3.batch.map((t) => t.name)).toEqual(['Group 6', 'Group 0', 'Group 1']);
       expect(res3.nextCursor).toBe(2);
+      expect(loadScraperState(statePath).fbGroupCursor).toBe(2);
     });
 
     test('BROWSER_CACHE_DIR points to data/browser_cache', () => {

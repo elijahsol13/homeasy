@@ -1,0 +1,26 @@
+# Homeasy — current verified state
+
+Evidence cutoff: 2026-11-24 (production not rechecked on 2026-12-03). Last full checkpoint preserved byte-identically in [history](history/project_progress_2026-11-24_before_workflow_consolidation_2026-12-03.md); detailed commands and results in [execution archive](history/latest_session_work_2026-11-24_before_workflow_consolidation_2026-12-03.md). Accepted decisions: [decisions.md](decisions.md). Approved three-stage program: [modernization_plan.md](modernization_plan.md).
+
+## Verified baseline
+
+- **Engineering:** two long-lived branches main/develop, CI and artifact provenance established. Media release 7b89bfc published to VPS and Cloudflare Web/TMA on Nov 23; gallery API patch 3ba01df followed. Later Nov 24 VPS release uses image homeasy-api:25714de-groq-20261124 (four services), schema v60, checked health, SQLite integrity and backups. Local checkout has preexisting dirty work; never assume its HEAD represents production. Operational rollback rehearsal remains open.
+- **Data pipeline:** Mac residential Facebook/Camoufox with pinned identity; manual Khmer24 Mac → VPS; VPS API/bot/SQLite/worker/backup. Bright Data manual mode already deployed. Source data saved before AI; retry worker and shared quota ledger deployed. Free route order Qwen → Gemini 3.5 Flash Lite → GPT-OSS 120B (low reasoning) → other eligible Gemini routes; search Gemini-only. Measured Qwen 37/37 valid, 71/71 scored facts, median 1.271s; OSS120 low-effort 37/37, 71/71; Google comparison and limits: [AI_MODEL_LIMITS](../AI_MODEL_LIMITS.md). Production release isolated tests 107 suites/1198 tests; historical results only.
+- **Real Khmer24 Nov 24:** five new sources 6683–6687 saved, four classified on first claim, vacation rental rejected on scheduled retry; no ingest errors or remaining outbox. Two public, two pending (16875 geography, 16876 duplicate, preserve holds). Source-grounded rent/rooms and metadata districts checked. Recall gaps: washing machine 6683; AC and 1266/234 m² 6685; landmark Phsar Leu + 1.5 km 6684. Actual provider 503/fallback/retry observed. Final snapshot 2527 sources, 598 canonical; both SQLite checks OK.
+- **Media:** WebP full+thumbnail on VPS, source-scoped galleries, outbox, GC (90-day eligibility, link purge 104+, orphan bytes 118+). Initial unrelated gallery 1 deactivated and preserved. Correct gallery 2 source 6634: 5/9 declared photos, 10/10 WebP bytes verified, Web/TMA rendered. Complete Marketplace target capture verified locally for 9/9, 10/10, 15/15 ordered IDs; one bounded new listing with complete one-photo gallery uploaded with ACK (138832 bytes). Complete multi-photo automatic upload and public rendering still open. Non-Marketplace incomplete albums fail closed. Historical CDN placeholders remain; bulk recovery not yet authorized by this handoff.
+- **Catalog:** source-grounded district/map fixes and list navigation verified locally; controlled cohort and production acceptance open. Existing public Web/TMA use shared frontend, public access without Telegram. Native Android/iOS and real Telegram notification acceptance open.
+- **Earlier scoped fixes:** alert cooldown and Khmer24 same-URL enrichment fixed/tested locally; exact live acceptance of those regressions remains open.
+
+## Owner-approved work sequence (Nov 24 follow-up first)
+
+1. Bounded real Facebook → pinned Mac → durable outbox → VPS source preservation → free AI/retry → moderation/API. Verify complete multi-photo upload and rendering as applicable; use fresh production evidence only with appropriate scope.
+2. Correct source-backed extraction recall gaps listed above (multilingual/English, structured amenities/area/landmarks, preserve unknowns, price/rooms/geo and moderation decisions).
+3. Inspect Mac schedules, run history, outbox and VPS delivery; verify regular collection and correct scoped gaps. No broad replay or paid calls.
+4. Continue earlier approved gates in their recorded order where not already satisfied: live alert cooldown and Khmer24 same-URL verification; complete album/media acceptance then scoped historical recovery; source-backed catalog/geo/freshness cohort; same-SHA deployment/recovery with rollback rehearsal; real-device acceptance and catalog pilot. Read the relevant section of the approved plan/archived evidence before each gate. Do not repeat the completed Khmer24 pilot or earlier audit.
+
+Execution specification for these gates: [goal_mvp_acceptance.md](goal_mvp_acceptance.md). Future product/monetization work remains in roadmap and public web plan; no new priority inferred.
+
+## Workflow and boundaries
+
+2026-12-03: compact checkpoints and targeted role-based intake adopted per owner request; existing global hooks and memory configuration retained. Hook recovery is verified by local simulation, not genuine compaction. See [harness_protocol.md](harness_protocol.md) and [latest_session_work.md](latest_session_work.md).
+Protect dirty files, live DB/WAL/SHM, private sessions/device, credentials and production. Follow scoped authorizations in decisions/AGENTS; a historical permission does not expand present task. Do not silently start paid processing, live collection, publication, deployment or destructive operations.

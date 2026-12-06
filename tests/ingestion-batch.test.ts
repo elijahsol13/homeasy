@@ -6,6 +6,9 @@ import { FacebookLiveAdapter, Khmer24LiveAdapter, facebookGroupEnvelope } from '
 import { ReplayAdapter, type ClassifiedReplayPost } from '../src/modules/parser/replay-adapter';
 import { RepostClusteringService } from '../src/modules/parser/repost-clustering';
 import { CanonicalShadowService } from '../src/modules/parser/canonical-dedupe';
+import { sanitizeListingFacts } from '../src/modules/parser/listing-extraction';
+import { toLegacyListingExtraction } from '../src/modules/parser/canonical-listing-adapter';
+import { collectWeeklySources } from '../src/services/weekly-source-report.service';
 
 interface FixturePost { id: string; text: string; }
 
@@ -38,6 +41,289 @@ describe('IngestionService.ingestBatch', () => {
 
   const context = (ingestionMethod: SourceRunContext['ingestionMethod']): SourceRunContext => ({
     runType: 'REPLAY', ingestionMethod, observedAt: '2026-10-07T00:00:00.000Z',
+  });
+
+  it('attributes only accepted discovery acquisitions once and binds actual canonical creations', async () => {
+    const run = (key: string, at: string, price: number, runType: SourceRunContext['runType'] = 'DISCOVERY') => {
+      const adapter = new Khmer24LiveAdapter(async function* () {
+        yield { sourceId: 'siem-reap', sourceName: 'Khmer24', classification: 'HOUSING_SUPPLY' as const, listing: {
+          title: 'Apartment Wat Bo', description: `For rent $${price} monthly`, raw_text: `Apartment Wat Bo for rent $${price} monthly`,
+          source_url: 'https://www.khmer24.com/en/apartment-adid-991126', city: 'siem_reap' as const,
+          photos: [], price, currency: 'USD' as const, category: 'apartment' as const,
+          property_type: 'Apartment', location: 'Wat Bo', is_real_estate: true,
+        }};
+      });
+      return ingestion.ingestBatch(adapter, { runType, ingestionMethod: 'KHMER24_SCRAPER', observedAt: at,
+        ...(runType === 'DISCOVERY' ? { acquisition: { runId: key, batchId: key, acquiredAt: at } } : {}) });
+    };
+    const first = '2026-12-03T02:00:00.000Z';
+    const second = '2026-12-03T06:00:00.000Z';
+    expect((await run('first', first, 450)).errors).toEqual([]);
+    expect((await run('first', first, 450)).errors).toEqual([]);
+    expect((await run('second', second, 450)).errors).toEqual([]);
+    expect((await run('stale', first, 999)).errors).toEqual([]);
+    expect((await run('manual', second, 450, 'REPLAY')).errors).toEqual([]);
+    expect(db.prepare(`SELECT acquisition_run_key,source_change,classification FROM source_acquisition_observations ORDER BY id`).all()).toEqual([
+      { acquisition_run_key: 'first', source_change: 'new', classification: 'HOUSING_SUPPLY' },
+      { acquisition_run_key: 'second', source_change: 'unchanged', classification: 'HOUSING_SUPPLY' },
+    ]);
+    const property = db.prepare('SELECT id FROM canonical_properties').get() as { id: number };
+    const listing = db.prepare('SELECT id FROM canonical_listings').get() as { id: number };
+    expect(db.prepare(`SELECT o.acquisition_run_key,b.entity_type,b.entity_id,b.created_in_run
+      FROM source_acquisition_observations o JOIN source_acquisition_bindings b ON b.observation_id=o.id
+      ORDER BY o.id,b.entity_type`).all()).toEqual([
+      { acquisition_run_key: 'first', entity_type: 'listing', entity_id: listing.id, created_in_run: 1 },
+      { acquisition_run_key: 'first', entity_type: 'property', entity_id: property.id, created_in_run: 1 },
+      { acquisition_run_key: 'second', entity_type: 'listing', entity_id: listing.id, created_in_run: 0 },
+      { acquisition_run_key: 'second', entity_type: 'property', entity_id: property.id, created_in_run: 0 },
+    ]);
+  });
+
+  it('resolves earlier identical Bright Data discoveries without rewriting the historical report', async () => {
+    const deadline = Date.parse('2026-12-06T13:00:00Z');
+    const clock = jest.spyOn(Date, 'now');
+    const run = async (key: string, at: number, content: string, classification: string) => {
+      clock.mockReturnValue(at);
+      const post: ClassifiedReplayPost = { id: 'deferred', content, classification,
+        groupUrl: 'https://www.facebook.com/groups/123456', photos: [] };
+      class FixtureReplay extends ReplayAdapter {
+        async *fetchNewItems(): AsyncIterable<ClassifiedReplayPost> { yield post; }
+      }
+      const result = await ingestion.ingestBatch(new FixtureReplay('not-read'), { runType: 'DISCOVERY',
+        ingestionMethod: 'BRIGHTDATA', acquisition: { runId: key, batchId: key, acquiredAt: new Date(at).toISOString() } });
+      expect(result.errors).toEqual([]);
+    };
+    try {
+      await run('older-revision', deadline - 4000, 'An earlier post', 'UNCLASSIFIED');
+      await run('first', deadline - 3000, 'Unrelated community post', 'UNCLASSIFIED');
+      await run('second', deadline - 2000, 'Unrelated community post', 'UNCLASSIFIED');
+      const historical = collectWeeklySources(db, deadline);
+      expect(historical.brightdata).toMatchObject({ observations: 3, unclassified: 3 });
+      await run('resolved', deadline + 1000, 'Unrelated community post', 'IRRELEVANT');
+      expect(collectWeeklySources(db, deadline)).toEqual(historical);
+      expect(collectWeeklySources(db, deadline + 7 * 86_400_000).lateResolutions)
+        .toEqual([{ method: 'BRIGHTDATA', classification: 'IRRELEVANT', count: 2 }]);
+      expect(db.prepare('SELECT acquisition_run_key,classification FROM source_acquisition_observations ORDER BY id').all())
+        .toEqual([{ acquisition_run_key: 'older-revision', classification: 'UNCLASSIFIED' },
+          { acquisition_run_key: 'first', classification: 'IRRELEVANT' },
+          { acquisition_run_key: 'second', classification: 'IRRELEVANT' },
+          { acquisition_run_key: 'resolved', classification: 'IRRELEVANT' }]);
+    } finally { clock.mockRestore(); }
+  });
+
+  const khmer24Acquisition = (key: string, at: number, price: number,
+    classification: 'UNCLASSIFIED' | 'HOUSING_SUPPLY' = 'UNCLASSIFIED', sellerAddress?: string,
+    retrySourceVersion?: SourceRunContext['retrySourceVersion']) => {
+    const adapter = new Khmer24LiveAdapter(async function* () {
+      yield { sourceId: 'siem-reap', sourceName: 'Khmer24', classification, listing: {
+        title: 'Apartment Wat Bo', source_title: 'Apartment Wat Bo', raw_text: 'Apartment for monthly rent in Wat Bo',
+        source_text_origin: 'khmer24_json_ld_product' as const,
+        source_url: 'https://www.khmer24.com/en/apartment-adid-991129', city: 'siem_reap' as const,
+        photos: [], price, currency: 'USD' as const, source_price: price,
+        source_price_currency: 'USD' as const, source_price_origin: 'khmer24_json_ld_offer' as const,
+        category: 'apartment' as const, property_type: 'Apartment',
+        ...(sellerAddress ? { source_location: sellerAddress, source_location_origin: 'khmer24_json_ld_seller_address' as const } : {}),
+        ...(classification === 'HOUSING_SUPPLY' ? { is_real_estate: true } : { review_status: 'pending' as const, review_reason: 'LLM extraction unavailable' }),
+      }};
+    });
+    return ingestion.ingestBatch(adapter, { runType: retrySourceVersion ? 'REPARSE' : 'DISCOVERY', ingestionMethod: 'KHMER24_SCRAPER',
+      ...(retrySourceVersion ? { retrySourceVersion, observedAt: new Date(at).toISOString() }
+        : { acquisition: { runId: key, batchId: key, acquiredAt: new Date(at).toISOString() } }) });
+  };
+
+  it('accepts a changed Khmer24 platform price as a distinct retry input with the same source identity', async () => {
+    const at = Date.parse('2026-12-03T02:00:00Z');
+    const source = () => db.prepare('SELECT id,content_hash,media_hash,retry_input_revision,raw_payload_json,classification FROM source_items').get()!;
+    expect((await khmer24Acquisition('old-price', at, 400)).errors).toEqual([]);
+    const before = source();
+    expect(await khmer24Acquisition('new-price', at + 1000, 600)).toMatchObject({ errors: [], updatedSourceItems: 1, newVersions: 0 });
+    expect(source()).toMatchObject({ id: before.id, content_hash: before.content_hash, media_hash: before.media_hash,
+      retry_input_revision: Number(before.retry_input_revision) + 1, classification: 'UNCLASSIFIED' });
+    expect(JSON.parse(String(source().raw_payload_json)).listing).toMatchObject({ price: 600, source_price: 600 });
+    const rejected = await khmer24Acquisition('old-retry', at + 1500, 400, 'HOUSING_SUPPLY', undefined, {
+      id: Number(before.id), contentHash: String(before.content_hash), mediaHash: before.media_hash as string | null,
+      payload: String(before.raw_payload_json),
+    });
+    expect(rejected.errors).toHaveLength(1);
+    expect(JSON.stringify(rejected.errors)).toContain('Saved source changed during extraction');
+    expect(JSON.parse(String(source().raw_payload_json)).listing).toMatchObject({ price: 600, source_price: 600 });
+    expect((await khmer24Acquisition('stale-price', at + 500, 400)).errors).toEqual([]);
+    expect((await khmer24Acquisition('classified', at + 2000, 600, 'HOUSING_SUPPLY')).errors).toEqual([]);
+    expect(db.prepare('SELECT acquisition_run_key,classification FROM source_acquisition_observations ORDER BY id').all()).toEqual([
+      { acquisition_run_key: 'old-price', classification: 'UNCLASSIFIED' },
+      { acquisition_run_key: 'new-price', classification: 'HOUSING_SUPPLY' },
+      { acquisition_run_key: 'classified', classification: 'HOUSING_SUPPLY' },
+    ]);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM source_items').get()).toEqual({ n: 1 });
+  });
+
+  it('does not resolve an earlier Khmer24 price cohort when the price returns to its original value', async () => {
+    const at = Date.parse('2026-12-03T02:00:00Z');
+    expect((await khmer24Acquisition('first-400', at, 400)).errors).toEqual([]);
+    expect((await khmer24Acquisition('second-600', at + 1000, 600)).errors).toEqual([]);
+    expect((await khmer24Acquisition('third-400', at + 2000, 400, 'HOUSING_SUPPLY')).errors).toEqual([]);
+    expect(db.prepare('SELECT acquisition_run_key,classification FROM source_acquisition_observations ORDER BY id').all()).toEqual([
+      { acquisition_run_key: 'first-400', classification: 'UNCLASSIFIED' },
+      { acquisition_run_key: 'second-600', classification: 'UNCLASSIFIED' },
+      { acquisition_run_key: 'third-400', classification: 'HOUSING_SUPPLY' },
+    ]);
+    expect((await khmer24Acquisition('fourth-600', at + 3000, 600)).errors).toEqual([]);
+    const row = db.prepare('SELECT classification,raw_payload_json FROM source_items').get()!;
+    expect(row.classification).toBe('UNCLASSIFIED');
+    expect(JSON.parse(String(row.raw_payload_json)).listing).toMatchObject({ price: 600, source_price: 600 });
+  });
+
+  it('keeps acquired price metadata when applying a saved Khmer24 extraction', async () => {
+    const at = Date.parse('2026-12-03T02:00:00Z');
+    expect((await khmer24Acquisition('first', at, 400)).errors).toEqual([]);
+    const before = db.prepare('SELECT id,content_hash,media_hash,raw_payload_json FROM source_items').get()!;
+    expect((await khmer24Acquisition('retry', at + 1000, 600, 'HOUSING_SUPPLY', undefined, {
+      id: Number(before.id), contentHash: String(before.content_hash), mediaHash: before.media_hash as string | null,
+      payload: String(before.raw_payload_json),
+    })).errors).toEqual([]);
+    const row = db.prepare('SELECT classification,raw_payload_json FROM source_items').get()!;
+    expect(row.classification).toBe('HOUSING_SUPPLY');
+    expect(JSON.parse(String(row.raw_payload_json)).listing).toMatchObject({ price: 600, source_price: 400,
+      source_price_currency: 'USD', source_price_origin: 'khmer24_json_ld_offer' });
+  });
+
+  it('carries identical Khmer24 discoveries across provenance-only revisions and resolves them after the cutoff', async () => {
+    const deadline = Date.parse('2026-12-06T13:00:00Z');
+    const clock = jest.spyOn(Date, 'now');
+    try {
+      clock.mockReturnValue(deadline - 3000);
+      expect((await khmer24Acquisition('first', deadline - 3000, 400)).errors).toEqual([]);
+      clock.mockReturnValue(deadline - 2000);
+      expect((await khmer24Acquisition('same', deadline - 2000, 400)).errors).toEqual([]);
+      clock.mockReturnValue(deadline - 1000);
+      expect((await khmer24Acquisition('provenance', deadline - 1000, 400, 'UNCLASSIFIED', 'BKK1')).errors).toEqual([]);
+      expect(db.prepare('SELECT retry_input_revision FROM source_items').get()).toEqual({ retry_input_revision: 1 });
+      const historical = collectWeeklySources(db, deadline);
+      expect(historical.khmer24).toMatchObject({ observations: 3, unclassified: 3 });
+      clock.mockReturnValue(deadline + 1000);
+      expect((await khmer24Acquisition('resolved', deadline + 1000, 400, 'HOUSING_SUPPLY')).errors).toEqual([]);
+      expect(collectWeeklySources(db, deadline)).toEqual(historical);
+      expect(collectWeeklySources(db, deadline + 7 * 86_400_000).lateResolutions)
+        .toEqual([{ method: 'KHMER24_SCRAPER', classification: 'HOUSING_SUPPLY', count: 3 }]);
+      expect(db.prepare('SELECT acquisition_run_key,classification FROM source_acquisition_observations ORDER BY id').all()).toEqual([
+        ...['first', 'same', 'provenance', 'resolved'].map(acquisition_run_key => ({ acquisition_run_key, classification: 'HOUSING_SUPPLY' })),
+      ]);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM source_acquisition_bindings').get()).toEqual({ n: 8 });
+    } finally { clock.mockRestore(); }
+  });
+
+  it('counts delayed acquisitions in the week they are accepted by the database', async () => {
+    const deadline = Date.parse('2026-12-06T13:00:00Z');
+    const acquiredAt = new Date(deadline - 60_000).toISOString();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(deadline + 1_000);
+    try {
+      const adapter = new FixtureAdapter({ id: 'late-acquisition', text: 'Apartment for rent' });
+      const result = await ingestion.ingestBatch(adapter, { runType: 'DISCOVERY', ingestionMethod: 'BRIGHTDATA',
+        acquisition: { runId: 'late-run', batchId: 'late-batch', acquiredAt } });
+      expect(result.errors).toEqual([]);
+      expect(collectWeeklySources(db, deadline).brightdata.observations).toBe(0);
+      const next = collectWeeklySources(db, deadline + 7 * 86_400_000);
+      expect(next.brightdata).toMatchObject({ observations: 1, latestAcceptedMs: deadline + 1_000 });
+      expect(next.groups).toEqual([expect.objectContaining({ observations: 1, latestAcceptedMs: deadline + 1_000 })]);
+      expect(next.acquisitionPairs).toEqual([expect.objectContaining({ runKey: 'late-run', observations: 1 })]);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('does not assign canonical creations to a report cutoff before the reconciliation transaction', async () => {
+    const deadline = Date.parse('2026-12-06T13:00:00Z');
+    const acquiredAt = new Date(deadline - 60_000).toISOString();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(deadline - 1_000);
+    try {
+      const adapter = new Khmer24LiveAdapter(async function* () {
+        yield { sourceId: 'siem-reap', sourceName: 'Khmer24', classification: 'HOUSING_SUPPLY' as const, listing: {
+          title: 'Apartment Wat Bo', raw_text: 'Apartment Wat Bo for rent $450 monthly',
+          source_url: 'https://www.khmer24.com/en/apartment-adid-991128', city: 'siem_reap' as const,
+          photos: [], price: 450, currency: 'USD' as const, category: 'apartment' as const,
+          property_type: 'Apartment', location: 'Wat Bo', is_real_estate: true,
+        }};
+        clock.mockReturnValue(deadline + 1_000);
+      });
+      expect((await ingestion.ingestBatch(adapter, { runType: 'DISCOVERY', ingestionMethod: 'KHMER24_SCRAPER',
+        acquisition: { runId: 'late-reconciliation', batchId: 'late-reconciliation', acquiredAt } })).errors).toEqual([]);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM source_acquisition_bindings').get()).toEqual({ n: 2 });
+      const historical = collectWeeklySources(db, deadline);
+      expect(historical.khmer24).toMatchObject({ observations: 1, supply: 1, boundObservations: 0, newProperties: 0, missingHousingBindings: 1 });
+      expect(historical.combined).toEqual([]);
+      expect(historical.overlap).toEqual([]);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('retains recovered source facts through Khmer24 ingestion and canonical detail without inventing a pin', async () => {
+    const text = 'Villa for rent. Siem Reap, Sala Kamreuk. $1200/month. 2 bedrooms. 3 bathrooms. Washing machines. AC. 1.5 km from Phsar Leu. Land size: 1266 m². Villa area: 234 m². 5 minutes to Pub Street.';
+    const facts = sanitizeListingFacts({
+      is_supported_listing: true, title_en: 'Villa for Rent', description_en: 'Villa available for monthly rent.',
+      property_type: 'Private Villa', city: 'Siem Reap', price: 1200, currency: 'USD',
+      marketing_landmarks: ['5 minutes to Pub Street'], landmarks: [], discovered_amenities: [],
+    }, text)!;
+    const legacy = toLegacyListingExtraction(facts);
+    const adapter = new Khmer24LiveAdapter(async function* () {
+      yield { sourceId: 'siem-reap', sourceName: 'Khmer24', classification: 'HOUSING_SUPPLY' as const, listing: {
+        title: legacy.title_en, description: legacy.description_en, raw_text: text,
+        source_url: 'https://www.khmer24.com/en/villa-adid-991124', city: 'siem_reap' as const,
+        photos: [], price: legacy.price!, currency: legacy.currency, category: 'house' as const,
+        property_type: legacy.property_type!, location: legacy.location ?? undefined,
+        bedrooms: legacy.bedrooms ?? undefined, bathrooms: legacy.bathrooms ?? undefined,
+        amenities: legacy.discovered_amenities, marketing_landmarks: legacy.marketing_landmarks,
+        is_real_estate: legacy.is_real_estate, listing_facts_json: JSON.stringify(facts),
+      }};
+    });
+    const result = await ingestion.ingestBatch(adapter, {
+      ...context('KHMER24_SCRAPER'), runType: 'DISCOVERY', observedAt: new Date().toISOString(),
+    });
+    expect(result.errors).toEqual([]);
+    const row = db.prepare('SELECT id,listing_facts_json FROM canonical_listings').get() as { id: number; listing_facts_json: string };
+    expect(JSON.parse(row.listing_facts_json)).toMatchObject({
+      discovered_amenities: expect.arrayContaining(['air_conditioner', 'washing_machine']),
+      landmarks: ['Phsar Leu Market'], marketing_landmarks: ['5 minutes to Pub Street'],
+      price: 1200, bedrooms: 2, bathrooms: 3,
+    });
+    const property = createContainer({ db }).canonicalListingRepo.getPropertyById(row.id, true)!;
+    expect(property).toMatchObject({
+      price: 120000, bedrooms: 2, bathrooms: 3, latitude: null, longitude: null,
+      amenities: expect.arrayContaining(['air_conditioner', 'washing_machine']),
+      landmarks: ['Phsar Leu Market'], marketing_landmarks: ['5 minutes to Pub Street'],
+    });
+    expect(property.description).toContain('Plot area: 1266 m²');
+    expect(property.description).toContain('Building area: 234 m²');
+    expect(property.description).toContain('1.5 km from Phsar Leu Market');
+  });
+
+  it('refreshes the same canonical listing when verified amenities change or become explicitly empty', async () => {
+    const run = (text: string, observedAt: string) => {
+      const facts = sanitizeListingFacts({
+        is_supported_listing: true, title_en: 'Apartment Wat Bo', description_en: 'Apartment for monthly rent.',
+        property_type: 'Apartment', city: 'Siem Reap', price: 450, currency: 'USD',
+        landmarks: [], marketing_landmarks: [], discovered_amenities: [],
+      }, text)!;
+      const adapter = new Khmer24LiveAdapter(async function* () {
+        yield { sourceId: 'siem-reap', sourceName: 'Khmer24', classification: 'HOUSING_SUPPLY' as const, listing: {
+          title: facts.title_en, description: facts.description_en, raw_text: text,
+          source_url: 'https://www.khmer24.com/en/apartment-adid-991125', city: 'siem_reap' as const,
+          photos: [], price: 450, currency: 'USD' as const, category: 'apartment' as const,
+          property_type: 'Apartment', location: 'Wat Bo', amenities: facts.discovered_amenities,
+          is_real_estate: true, listing_facts_json: JSON.stringify(facts),
+        }};
+      });
+      return ingestion.ingestBatch(adapter, { ...context('KHMER24_SCRAPER'), runType: 'DISCOVERY', observedAt });
+    };
+    const base = 'Apartment Wat Bo for rent. $450/month. 2 bedrooms. 2 bathrooms.';
+    await run(`${base} AC.`, '2026-10-07T00:00:00Z');
+    const initial = db.prepare('SELECT id,amenities FROM canonical_listings').get() as { id: number; amenities: string };
+    expect(JSON.parse(initial.amenities)).toEqual(['air_conditioner']);
+    const update = await run(`${base} Washing machines.`, '2026-10-08T00:00:00Z');
+    expect(update).toMatchObject({ updatedSourceItems: 1, canonicalBindingsUpdated: 1 });
+    const repo = createContainer({ db }).canonicalListingRepo;
+    expect(repo.getPropertyById(initial.id, true)?.amenities).toEqual(['washing_machine']);
+    expect(db.prepare('SELECT id,amenities FROM canonical_listings').get()).toEqual({ id: initial.id, amenities: '["washing_machine"]' });
+    const empty = await run(`${base} AC: unavailable. Washing machine: none.`, '2026-10-09T00:00:00Z');
+    expect(empty).toMatchObject({ updatedSourceItems: 1, canonicalBindingsUpdated: 1 });
+    expect(repo.getPropertyById(initial.id, true)?.amenities).toEqual([]);
+    expect(db.prepare('SELECT id,amenities FROM canonical_listings').get()).toEqual({ id: initial.id, amenities: '[]' });
   });
 
   it('attributes a failed pre-write enrichment to its source in processing run metrics', async () => {
@@ -225,6 +511,55 @@ describe('IngestionService.ingestBatch', () => {
     });
   });
 
+  it('accepts a corrected Khmer24 pin on same-hash unclassified rediscovery while retaining facts and moderation', async () => {
+    const ingest = (latitude: number, longitude: number, observedAt: string, classified: boolean) =>
+      ingestion.ingestBatch(new Khmer24LiveAdapter(async function* () {
+        yield { sourceId: 'siem-reap', sourceName: 'Khmer24',
+          classification: classified ? 'HOUSING_SUPPLY' as const : 'UNCLASSIFIED' as const,
+          listing: { title: 'Villa in Sala Kamreuk', description: 'Villa for $700 monthly',
+            raw_text: 'Villa for $700 monthly 3 bedrooms 4 bathrooms',
+            source_url: 'https://www.khmer24.com/en/villa-for-rent-adid-14071625',
+            city: 'siem_reap' as const, photos: ['https://example.com/villa.jpg'],
+            latitude, longitude, maps_url: `https://www.google.com/maps?q=${latitude},${longitude}`,
+            ...(classified ? { location: 'Sala Kamreuk', price: 700, currency: 'USD' as const,
+              category: 'house' as const, property_type: 'Villa', bedrooms: 3, bathrooms: 4,
+              listing_facts_json: JSON.stringify({ offer_type: 'rent', sangkat: 'Sala Kamreuk' }),
+            } : { review_reason: 'LLM extraction unavailable' }),
+          },
+        };
+      }), { ...context('KHMER24_SCRAPER'), runType: 'DISCOVERY', observedAt });
+
+    expect((await ingest(13.360123, 103.862345, '2026-10-07T00:00:00Z', true)).errors).toEqual([]);
+    const source = () => db.prepare('SELECT id,classification,content_hash,media_hash,retry_input_revision,raw_payload_json FROM source_items').get()!;
+    const before = source();
+    const { id } = db.prepare('SELECT id FROM canonical_listings').get() as { id: number };
+    db.prepare("UPDATE canonical_listing_moderation SET review_status='pending', review_reason='Geography hold', decision_origin='EXPLICIT_CANONICAL' WHERE listing_id=?").run(id);
+    const moderation = db.prepare('SELECT * FROM canonical_listing_moderation WHERE listing_id=?').get(id);
+
+    const corrected = await ingest(13.360223, 103.862445, '2026-10-08T00:00:00Z', false);
+    expect(corrected.errors).toEqual([]);
+    const after = source();
+    const pin = { latitude: 13.360223, longitude: 103.862445,
+      maps_url: 'https://www.google.com/maps?q=13.360223,103.862445' };
+    const payload = JSON.parse(String(after.raw_payload_json));
+    expect(payload.listing).toMatchObject({ ...pin, price: 700, bedrooms: 3, bathrooms: 4 });
+    expect(payload.listingExtraction).toMatchObject(pin);
+    expect(after).toMatchObject({ id: before.id, classification: 'HOUSING_SUPPLY',
+      content_hash: before.content_hash, media_hash: before.media_hash,
+      retry_input_revision: Number(before.retry_input_revision) + 1 });
+    expect(corrected).toMatchObject({ unchangedSourceItems: 1, newVersions: 0, canonicalBindingsUpdated: 1 });
+    const repo = createContainer({ db }).canonicalListingRepo;
+    expect(repo.getPropertyById(id, true)).toMatchObject({ ...pin, price: 70000, bedrooms: 3, bathrooms: 4 });
+    expect(repo.getPropertyById(id)).toBeFalsy();
+    expect(db.prepare('SELECT * FROM canonical_listing_moderation WHERE listing_id=?').get(id)).toEqual(moderation);
+    expect(db.prepare('SELECT COUNT(*) n FROM source_item_versions').get()).toEqual({ n: 1 });
+
+    await ingest(13.360123, 103.862345, '2026-10-07T12:00:00Z', false);
+    expect(source()).toEqual(after);
+    await ingest(13.360223, 103.862445, '2026-10-09T00:00:00Z', false);
+    expect(source()).toEqual(after);
+  });
+
   it('keeps one source item and preserves the previous version after an edit', async () => {
     const first = await ingestion.ingestBatch(new FixtureAdapter({ id: '123', text: 'For rent $400' }), context('REPLAY'));
     const second = await ingestion.ingestBatch(new FixtureAdapter({ id: '123', text: 'For rent $350' }), {
@@ -319,6 +654,28 @@ describe('IngestionService.ingestBatch', () => {
     expect(db.prepare('SELECT COUNT(*) AS n FROM canonical_listing_source_occurrences').get()).toEqual({ n: 0 });
     expect(db.prepare('SELECT COUNT(*) AS n FROM processing_runs').get()).toEqual({ n: 0 });
     failOnce.mockRestore();
+  });
+
+  it('does not roll back an unrelated same-connection write when atomic ingestion fails', async () => {
+    db.exec('CREATE TABLE unrelated_write (id INTEGER PRIMARY KEY)');
+    const adapter = new FixtureAdapter({ id: 'atomic-isolation', text: '2BR apartment Wat Bo for rent $400' });
+    const normalize = adapter.normalize.bind(adapter);
+    let unrelatedWrite: Promise<void> | undefined;
+    jest.spyOn(adapter, 'normalize').mockImplementation(raw => {
+      unrelatedWrite = Promise.resolve().then(() => { db.exec('INSERT INTO unrelated_write VALUES (1)'); });
+      return normalize(raw);
+    });
+    const failOnce = jest.spyOn(CanonicalShadowService.prototype, 'reconcileSourceItemsScoped')
+      .mockImplementationOnce(() => { throw new Error('simulated scoped reconciliation failure'); });
+    try {
+      await expect(ingestion.ingestBatch(adapter, {
+        ...context('BRIGHTDATA'), runType: 'DISCOVERY', atomicDbStage: true,
+      })).rejects.toThrow('simulated scoped reconciliation failure');
+      await unrelatedWrite;
+      expect(db.prepare('SELECT id FROM unrelated_write').all()).toEqual([{ id: 1 }]);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM source_items').get()).toEqual({ n: 0 });
+      expect(db.prepare('SELECT COUNT(*) AS n FROM processing_runs').get()).toEqual({ n: 0 });
+    } finally { failOnce.mockRestore(); }
   });
 
   it('returns mutation diagnostics and rolls back an unexpected alias write', async () => {

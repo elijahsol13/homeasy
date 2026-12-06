@@ -1,3 +1,15 @@
+/** Identity for browser detail navigation, including localized slug aliases. */
+export function khmer24DetailAdId(value: string): string | null {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || !['khmer24.com', 'www.khmer24.com'].includes(url.hostname)
+      || url.username || url.password || url.port) return null;
+    return /^\/(?:en\/|km\/|kh\/|zh\/)?[^/]+-adid-([1-9]\d*)\/?$/i.exec(url.pathname)?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** Inspect a Khmer24 detail document, not merely its HTTP status. */
 export function classifyKhmer24DetailLiveness(
   html: string,

@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { GeminiProvider } from '../src/modules/ai/gemini.provider';
+import { createBenchmarkAiRouter } from '../src/modules/ai/cascade';
 import { CanonicalListingRepository } from '../src/database/repositories/canonical-listing.repo';
 import { validateCanonicalListingBatch } from '../src/modules/parser/canonical-listing-extractor';
 import { LISTING_EXTRACTION_PROMPT, geographyStatus, sanitizeListingFacts } from '../src/modules/parser/listing-extraction';
@@ -126,8 +126,7 @@ async function main(): Promise<void> {
       return p?.typedValid && p.sourceItemId === row.source_item_id && p.sourceSha256 === sha(row.raw_text);
     }).length, scheduled: remaining.length, output: OUTPUT }));
   if (!run) return;
-  const provider = new GeminiProvider();
-  if (!provider.isAvailable()) throw new Error('Gemini key is unavailable; zero outbound calls');
+  const router = createBenchmarkAiRouter(MODEL);
   mkdirSync(dirname(OUTPUT), { recursive: true });
   if (!existsSync(OUTPUT)) writeFileSync(OUTPUT, '', { mode: 0o600 });
   chmodSync(OUTPUT, 0o600);
@@ -148,9 +147,10 @@ async function main(): Promise<void> {
     for (let attempt = 1; attempt <= 2; attempt++) {
       record.attempts = attempt;
       try {
-      const { data, metric } = await provider.generateJson<{ items: Array<{ id: string; result: unknown }> }>({
+      const { data, metrics } = await router.generateJson<{ items: Array<{ id: string; result: unknown }> }>({
         model: MODEL, systemPrompt: prompt, userPrompt: input, maxOutputTokens: 2048,
       });
+      const metric = metrics[metrics.length - 1]!;
       record.inputTokens = metric.inputTokens;
       record.outputTokens = metric.outputTokens;
       const validation = validateCanonicalListingBatch(data, new Map([[String(row.id), source]]),
@@ -180,7 +180,7 @@ async function main(): Promise<void> {
     completed++;
     console.log(JSON.stringify({ completed, total: remaining.length, id: row.id,
       valid: record.typedValid, reviewReasons: record.reviewReasons ?? [], error: record.error ?? null }));
-    if (record.error && /quota|resource_exhausted|requests.per.day|RPD/i.test(record.error)) break;
+    if (record.error && /quota|resource_exhausted|requests.per.day|RPD|configured limits|AI inference is unavailable/i.test(record.error)) break;
     if (consecutiveProviderFailures >= 3) {
       console.error('Stopped after three consecutive Gemini provider failures; replay is resumable');
       break;

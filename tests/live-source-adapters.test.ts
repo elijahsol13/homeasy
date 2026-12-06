@@ -16,6 +16,15 @@ describe('live unified source adapters', () => {
     expect((item.raw as unknown as { photos: string[] }).photos).toHaveLength(1);
   });
 
+  it.each([undefined, '', '   '])('rejects declared acquisition provenance without an original heading (%j)', sourceTitle => {
+    const adapter = new Khmer24LiveAdapter(async function* () {});
+    expect(() => adapter.normalize({ sourceId: 'siem-reap', sourceName: 'Khmer24',
+      listing: { source_url: 'https://www.khmer24.com/en/apartment-adid-12345',
+        source_text_origin: 'khmer24_json_ld_product', source_title: sourceTitle,
+        title: 'Generated title', raw_text: 'Original body', photos: [] },
+    })).toThrow(/original heading/);
+  });
+
   it('retains independently captured Khmer24 source asking price and provenance in raw payload', () => {
     const adapter = new Khmer24LiveAdapter(async function* () {});
     const item = adapter.normalize({ sourceId: 'siem-reap', sourceName: 'Khmer24', listing: {

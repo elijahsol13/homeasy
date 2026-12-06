@@ -14,13 +14,14 @@ import path from 'path';
 import fs from 'fs';
 import type { Browser, BrowserContext, Page } from 'playwright';
 import type { RawListing } from './schemas';
-import { classifyKhmer24DetailLiveness } from './khmer24-liveness';
+import { classifyKhmer24DetailLiveness, khmer24DetailAdId } from './khmer24-liveness';
 import { runMigrations } from '../../database/migrate';
 import { assertLegacyPropertiesUnchanged, installLegacyPropertiesWriteGuard, snapshotLegacyProperties } from '../../database/legacy-write-guard';
 import type { AppContainer } from '../../container';
 import { createContainer } from '../../container';
 import type { PropertyCategory } from '../../config/settings';
 import type { LiveListingEnvelope } from './live-source-adapters';
+import type { ListingExtractionObserver, ListingRetryObserver } from './canonical-listing-extractor';
 import {
   extractListingsBatchWithLLM,
   categoryFromPropertyType,
@@ -28,11 +29,14 @@ import {
   type LLMExtractedListing,
 } from './extractor';
 import { isNonRealEstateSpam } from './spam-detector';
-import { findCanonicalLocation, isCoordinateInSanityBounds, resolveGoogleMapsShortlink } from '../../config/locations';
-import { launchCamoufox, type CamoufoxBrowser } from './camoufox-server';
+import { isCoordinateInSanityBounds, resolveGoogleMapsShortlink } from '../../config/locations';
+import type { CamoufoxBrowser } from './camoufox-server';
+import { launchKhmer24Camoufox, khmer24StorageState } from './khmer24-browser';
 import { attachTrafficGuard } from './traffic-guard';
-import { isKhmer24OriginalWithinDays, isStaleKhmer24Original, khmer24OriginalPostedAt, khmer24PublishedAt, khmer24SourceLocation } from './khmer24-http';
-import { isKnownKhmer24AdministrativePin } from './source-geography';
+import { isKhmer24ChallengePage, isKhmer24OriginalWithinDays, isStaleKhmer24Original, khmer24DetailGallery, khmer24OriginalPostedAt, khmer24PublishedAt, khmer24SellerAddress, khmer24SourceLocation } from './khmer24-http';
+import { isKnownKhmer24AdministrativePin, sourceAssertsSiemReapPropertyCity } from './source-geography';
+import { khmer24SourceSangkat } from './listing-extraction';
+import { isUnenrichedKhmer24Listing } from './khmer24-source-text';
 import { factualListingFallback } from './listing-editorial';
 
 export const K24_SESSION_PATH = path.join(process.cwd(), 'data', 'k24_session.json');
@@ -68,7 +72,7 @@ export const KHMER24_TARGETS: ScrapeTarget[] = [
   { name: 'Siem Reap — Rooms for Rent', category: 'room', city: 'siem_reap', type: 'rent', categorySlug: 'room-for-rent', locationSlug: 'siem-reap' },
 ];
 
-export function buildFeedPageUrl(target: ScrapeTarget, days?: 14, limit?: number): string {
+export function buildFeedPageUrl(target: ScrapeTarget, days?: 2 | 14, limit?: number): string {
   // Khmer24 recognizes province=siem-reap; location=siem-reap leaves the city unselected.
   const query = new URLSearchParams({
     province: target.locationSlug,
@@ -89,16 +93,25 @@ export function parseKhmer24FeedNuxtData(
   payload: string,
   target: Pick<ScrapeTarget, 'locationSlug' | 'categorySlug'>,
   maxLinks: number,
+  requireValidFeed = false,
+  fullCoverage = false,
 ): string[] {
-  if (!payload || maxLinks <= 0) return [];
+  requireValidFeed ||= fullCoverage;
+  const invalidFeed = (): string[] => {
+    if (requireValidFeed) throw new Error('Khmer24 feed is missing, malformed, or contains no eligible posts despite a nonzero count');
+    return [];
+  };
+  if (fullCoverage && (!Number.isSafeInteger(maxLinks) || maxLinks <= 0)) return invalidFeed();
+  if (maxLinks <= 0) return [];
+  if (!payload) return invalidFeed();
 
   let raw: unknown;
   try {
     raw = JSON.parse(payload);
   } catch {
-    return [];
+    return invalidFeed();
   }
-  if (!Array.isArray(raw)) return [];
+  if (!Array.isArray(raw)) return invalidFeed();
 
   const resolve = (value: unknown): unknown => typeof value === 'number' ? raw[value] : value;
   const asObject = (value: unknown): Record<string, unknown> | null =>
@@ -106,44 +119,70 @@ export function parseKhmer24FeedNuxtData(
       ? value as Record<string, unknown>
       : null;
 
-  for (const item of raw) {
+  const candidates = raw.filter(item => {
+    const feed = asObject(item);
+    return feed && 'total' in feed && 'limit' in feed && 'data' in feed;
+  });
+  if (requireValidFeed && candidates.length !== 1) return invalidFeed();
+  let confirmedEmpty = false;
+  for (const item of candidates) {
     const feed = asObject(item);
     if (!feed || !('total' in feed) || !('limit' in feed) || !('data' in feed)) continue;
     const data = resolve(feed.data);
     if (data === null || typeof data !== 'object') continue;
+    const total = resolve(feed.total);
+    const limit = resolve(feed.limit);
+    if (requireValidFeed && (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0 ||
+        typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit <= 0)) return invalidFeed();
+    if (fullCoverage && (typeof total !== 'number' || typeof limit !== 'number' ||
+        resolve(feed.offset) !== 0 || total > maxLinks || total > limit)) return invalidFeed();
+    if (total === 0) confirmedEmpty = true;
 
     const wrappers = Array.isArray(data) ? data : Object.values(data);
+    if (requireValidFeed && total === 0 && wrappers.length === 0 && !Array.isArray(data)) return invalidFeed();
     const links: string[] = [];
     const seen = new Set<string>();
     for (const wrapperRef of wrappers) {
       const wrapper = asObject(resolve(wrapperRef));
       const post = asObject(resolve(wrapper?.data));
-      if (!post) continue;
-
-      const location = asObject(resolve(post.location));
-      const category = asObject(resolve(post.category));
-      if (resolve(location?.slug) !== target.locationSlug || resolve(category?.slug) !== target.categorySlug) {
+      const provinceSlug = resolve(asObject(resolve(post?.location))?.slug);
+      const categorySlug = resolve(asObject(resolve(post?.category))?.slug);
+      const link = resolve(post?.link);
+      const strictEmpty = requireValidFeed && total === 0;
+      if (!post || typeof provinceSlug !== 'string' || !provinceSlug.trim() ||
+          typeof categorySlug !== 'string' || !categorySlug.trim() ||
+          typeof link !== 'string' || !link.includes('-adid-')) {
+        if (strictEmpty) return invalidFeed();
         continue;
       }
-
-      const link = resolve(post.link);
-      if (typeof link !== 'string' || !link.includes('-adid-')) continue;
       let url: URL;
       try {
         url = new URL(link, 'https://www.khmer24.com');
       } catch {
+        if (strictEmpty) return invalidFeed();
         continue;
       }
-      if (url.protocol !== 'https:' || !['khmer24.com', 'www.khmer24.com'].includes(url.hostname)) continue;
+      const adId = khmer24DetailAdId(url.href);
+      if (!adId) {
+        if (strictEmpty) return invalidFeed();
+        continue;
+      }
+      if (provinceSlug !== target.locationSlug || categorySlug !== target.categorySlug) continue;
       const canonical = `${url.origin}${url.pathname}`;
-      if (seen.has(canonical)) continue;
-      seen.add(canonical);
+      if (seen.has(adId)) continue;
+      seen.add(adId);
       links.push(canonical);
-      if (links.length >= maxLinks) return links;
+      if (!requireValidFeed && links.length >= maxLinks) return links;
     }
-    if (links.length > 0) return links;
+    // Promoted rows may be excluded, but cannot replace the advertised coverage.
+    // A caller requesting fewer links than the provider total can still sample.
+    if (requireValidFeed && typeof total === 'number' && typeof limit === 'number') {
+      if (links.length < Math.min(total, maxLinks) || (total === 0 && links.length > 0)) return invalidFeed();
+    }
+    if (fullCoverage && links.length !== total) return invalidFeed();
+    if (links.length > 0) return links.slice(0, maxLinks);
   }
-  return [];
+  return confirmedEmpty ? [] : invalidFeed();
 }
 
 // ─── Browser Automation Helpers ───────────────────────────────────────────────
@@ -186,24 +225,40 @@ async function fetchListingUrlsFromFeed(
   ctx: BrowserContext,
   target: ScrapeTarget,
   maxLinks = 15,
-  days?: 14,
+  days?: 2 | 14,
+  fullCoverage = false,
 ): Promise<string[]> {
   const feedUrl = buildFeedPageUrl(target, days, maxLinks);
   const page = await ctx.newPage();
 
   try {
     await setupRelaxedTrafficGuard(page);
-    await page.goto(feedUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    const response = await page.goto(feedUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    const status = response?.status();
+    if (status === 401 || status === 403) {
+      throw new Khmer24SessionExpiredError(`Khmer24 feed HTTP ${status}: ${feedUrl}`);
+    }
+    if (status !== 200) {
+      throw new Error(`Khmer24 feed HTTP ${status ?? 'response missing'}: ${feedUrl}`);
+    }
     await checkCloudflareBlock(page, feedUrl);
+    if (isKhmer24ChallengePage(await page.content())) {
+      throw new Khmer24SessionExpiredError(`Khmer24 feed challenge/block page: ${feedUrl}`);
+    }
+    const requested = new URL(feedUrl);
+    const actual = new URL(page.url());
+    if (actual.protocol !== 'https:' || actual.port !== requested.port ||
+        !['www.khmer24.com', 'khmer24.com'].includes(actual.hostname) ||
+        actual.pathname !== requested.pathname ||
+        [...requested.searchParams].some(([key, value]) =>
+          actual.searchParams.getAll(key).length !== 1 || actual.searchParams.get(key) !== value)) {
+      throw new Error(`Khmer24 feed identity mismatch: ${feedUrl}`);
+    }
 
     const payload = await page.evaluate(() => document.getElementById('__NUXT_DATA__')?.textContent ?? '');
-    const links = parseKhmer24FeedNuxtData(payload, target, maxLinks);
+    const links = parseKhmer24FeedNuxtData(payload, target, maxLinks, true, fullCoverage);
     if (links.length === 0) console.warn(`⚠️  [Feed Scraper] No eligible ${target.locationSlug} posts in ${feedUrl}`);
     return links;
-  } catch (err: unknown) {
-    if (isKhmer24BrowserClosedError(err)) throw err;
-    console.warn(`⚠️  [Feed Scraper] Error on ${feedUrl}:`, err instanceof Error ? err.message : String(err));
-    return [];
   } finally {
     await page.close().catch(() => {});
   }
@@ -214,10 +269,10 @@ async function fetchListingUrlsFromFeed(
  *
  * Khmer24 injects a `Product` + `Offer` schema into every detail page:
  *   - description: full post text (no masks)
- *   - offers.price / offers.priceCurrency: clean numeric price in USD
- *   - offers.seller.telephone[]: array of UNMASKED phone numbers
+ *   - offers.price / offers.priceCurrency: source price and currency
+ *   - offers.seller.telephone[]: contact fields when publicly present
  *   - image[]: array of high-res photo URLs (-b.jpg)
- *   - offers.seller.address.streetAddress: district-level location
+ *   - offers.seller.address.streetAddress: seller address, with separate property-location checks
  *
  * Falls back to DOM extraction if JSON-LD is missing or malformed.
  */
@@ -227,18 +282,40 @@ export async function scrapeListingDetail(ctx: BrowserContext, target: ScrapeTar
 
   try {
     await setupRelaxedTrafficGuard(page);
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    const status = response?.status();
+    if (status === 401 || status === 403) {
+      throw new Khmer24SessionExpiredError(`Khmer24 detail HTTP ${status}: ${url}`);
+    }
+    if (status !== 200 && status !== 404 && status !== 410) {
+      throw new Error(`Khmer24 detail HTTP ${status ?? 'response missing'}: ${url}`);
+    }
     await checkCloudflareBlock(page, url);
-
-    const nuxtPayload = await page.evaluate(() => document.getElementById('__NUXT_DATA__')?.textContent ?? '');
-    const originalPostedAt = khmer24OriginalPostedAt(nuxtPayload, url);
-    if (requireOriginalDate && !originalPostedAt) {
-      console.log(`  🗓️  Skipping missing original posted_date: ${url.split('/').pop()}`);
+    const expectedAdId = khmer24DetailAdId(url);
+    if (!expectedAdId || khmer24DetailAdId(page.url()) !== expectedAdId) {
+      throw new Error(`Khmer24 detail identity mismatch: ${url}`);
+    }
+    const html = await page.content();
+    if (isKhmer24ChallengePage(html)) {
+      throw new Khmer24SessionExpiredError(`Khmer24 challenge/block page: ${url}`);
+    }
+    const liveness = classifyKhmer24DetailLiveness(html, expectedAdId);
+    if (status === 404 || status === 410) {
+      if (liveness === 'alive') throw new Error(`Khmer24 detail HTTP ${status} contradicts live content: ${url}`);
       return null;
     }
 
+    const nuxtPayload = await page.evaluate(() => document.getElementById('__NUXT_DATA__')?.textContent ?? '');
+    const originalPostedAt = khmer24OriginalPostedAt(nuxtPayload, url);
+    if (liveness === 'dead' && !originalPostedAt) return null;
+    if (requireOriginalDate && !originalPostedAt) {
+      throw new Error(`Khmer24 detail missing or invalid original posted_date: ${url}`);
+    }
+
     // ── Primary: extract from JSON-LD (no hydration needed, pure SSR) ──────────
-    const extracted = await page.evaluate(() => {
+    const extraction = await page.evaluate((adId) => {
+      let hasProduct = false;
+      const matchingProducts = [];
       // Khmer24 injects a `Product` schema in <script type="application/ld+json">
       const ldScripts = Array.from(document.querySelectorAll('script[type="application/ld+json"]'));
       for (const script of ldScripts) {
@@ -247,67 +324,65 @@ export async function scrapeListingDetail(ctx: BrowserContext, target: ScrapeTar
           // The data is an array: find the Product entry
           const items = Array.isArray(raw) ? raw : [raw];
           for (const item of items) {
-            if (item['@type'] !== 'Product' || !item.name) continue;
-
-            const offer = item.offers || {};
-            const seller = offer.seller || {};
-            const address = seller.address || {};
-            const publishedMeta = document.querySelector('meta[property="article:published_time"],meta[itemprop="datePublished"],meta[name="datePublished"]')?.getAttribute('content');
-
-            // Price: offer.price is already a clean number string e.g. "1300.00"
-            const priceStr: string = String(offer.price || '');
-            const price = parseFloat(priceStr.replace(/[^0-9.]/g, '')) || undefined;
-            const sourceCurrency: 'USD' | 'KHR' | undefined =
-              offer.priceCurrency === 'USD' || offer.priceCurrency === 'KHR'
-                ? offer.priceCurrency : undefined;
-            const currency: string = sourceCurrency || 'USD';
-
-            // Phones: seller.telephone is string | string[] — all unmasked
-            const rawPhones = seller.telephone;
-            const phones: string[] = Array.isArray(rawPhones)
-              ? rawPhones
-              : rawPhones ? [rawPhones] : [];
-
-            // Photos: item.image is string | string[]
-            const rawImages = item.image;
-            const photos: string[] = Array.isArray(rawImages)
-              ? rawImages
-              : rawImages ? [rawImages] : [];
-
-            // Location: street address is the most precise (district level)
-            const location: string = address.streetAddress || address.addressLocality || '';
-
-            return {
-              title: item.name as string,
-              description: item.description as string || '',
-              price,
-              currency,
-              sourceCurrency,
-              phone: phones[0] || '',
-              allPhones: phones,
-              photos,
-              location,
-              postedAt: item.datePublished || null,
-              publishedMeta,
-            };
+            if (!item || item['@type'] !== 'Product') continue;
+            hasProduct = true;
+            if ((typeof item.sku === 'string' || (typeof item.sku === 'number' && Number.isSafeInteger(item.sku) && item.sku > 0)) && String(item.sku) === adId) {
+              matchingProducts.push(item);
+            }
           }
         } catch {
           // malformed JSON-LD — skip
         }
       }
-      return null;
-    });
+      const productImages: unknown[] = matchingProducts.map(item => item.image);
+      const item = matchingProducts.find(item => typeof item.name === 'string' && item.name.trim());
+      if (!item) return { hasProduct, product: null, productImages };
+
+      const offer = item.offers || {};
+      const seller = offer.seller || {};
+      const address = seller.address || {};
+      const publishedMeta = document.querySelector('meta[property="article:published_time"],meta[itemprop="datePublished"],meta[name="datePublished"]')?.getAttribute('content');
+      // Price: offer.price is already a clean number string e.g. "1300.00"
+      const priceStr: string = String(offer.price || '');
+      const price = parseFloat(priceStr.replace(/[^0-9.]/g, '')) || undefined;
+      const sourceCurrency: 'USD' | 'KHR' | undefined =
+        offer.priceCurrency === 'USD' || offer.priceCurrency === 'KHR'
+          ? offer.priceCurrency : undefined;
+      const currency: string = sourceCurrency || 'USD';
+      // Phones: seller.telephone is string | string[] and may be masked.
+      const rawPhones = seller.telephone;
+      const phones: string[] = Array.isArray(rawPhones) ? rawPhones : rawPhones ? [rawPhones] : [];
+      return { hasProduct, productImages, product: {
+        title: item.name as string,
+        description: typeof item.description === 'string' ? item.description as string : undefined,
+        price,
+        currency,
+        sourceCurrency,
+        phone: phones[0] || '',
+        allPhones: phones,
+        sellerStreetAddress: address.streetAddress as unknown,
+        sellerLocality: address.addressLocality as unknown,
+        postedAt: item.datePublished || null,
+        publishedMeta,
+      } };
+    }, expectedAdId);
+    const extracted = extraction.product;
+    if (!extracted && (extraction.hasProduct || !originalPostedAt)) {
+      throw new Error(`Khmer24 detail content identity unverified: ${url}`);
+    }
+    const photos = khmer24DetailGallery(nuxtPayload, url, extraction.productImages);
 
     if (extracted && extracted.title) {
       // ✅ JSON-LD succeeded — rich structured data
-      const phone = extracted.allPhones.find(p => p && !p.toUpperCase().includes('X'))
-        ?? extracted.allPhones[0];
+      const phone = extracted.allPhones.find(p => p && !p.toUpperCase().includes('X'));
+      const sellerAddress = khmer24SellerAddress(extracted.sellerStreetAddress, extracted.sellerLocality);
 
       listing = {
         title: extracted.title,
-        description: extracted.description,
+        description: extracted.description ?? '',
         raw_text: extracted.description,
         source_title: extracted.title,
+        source_text_origin: 'khmer24_json_ld_product',
         price: extracted.price,
         currency: extracted.currency as 'USD' | 'KHR',
         ...(extracted.price ? {
@@ -317,9 +392,11 @@ export async function scrapeListingDetail(ctx: BrowserContext, target: ScrapeTar
         } : {}),
         type: target.type ?? 'rent',
         category: target.category,
-        location: extracted.location || undefined,
+        location: sellerAddress,
+        source_location: sellerAddress,
+        source_location_origin: sellerAddress ? 'khmer24_json_ld_seller_address' as const : undefined,
         city: target.city,
-        photos: extracted.photos,
+        photos,
         phone: phone || undefined,
         posted_at: originalPostedAt ?? khmer24PublishedAt(extracted.postedAt) ?? khmer24PublishedAt(extracted.publishedMeta),
         url,
@@ -350,6 +427,7 @@ export async function scrapeListingDetail(ctx: BrowserContext, target: ScrapeTar
           listing.source_price = domPrice;
           listing.source_price_origin = 'khmer24_dom_header';
           listing.source_price_currency = /KHR|៛/i.test(domPriceText) ? 'KHR' : /USD|\$/i.test(domPriceText) ? 'USD' : undefined;
+          if (listing.source_price_currency) listing.currency = listing.source_price_currency;
         }
       }
     } else {
@@ -389,17 +467,7 @@ export async function scrapeListingDetail(ctx: BrowserContext, target: ScrapeTar
 
         // Description: whitespace-break-spaces paragraph is the post body
         const descEl = document.querySelector('[class*="whitespace-break-spaces"]');
-        const description = descEl?.textContent?.trim() || '';
-
-        // Photos from img src
-        const imgs: string[] = [];
-        document.querySelectorAll('img').forEach(img => {
-          const src = img.getAttribute('data-src') || img.getAttribute('src') || '';
-          if (src.includes('images.khmer24.co')) {
-            const hi = src.replace(/-[a-z]\.jpg$/i, '-b.jpg');
-            if (!imgs.includes(hi)) imgs.push(hi);
-          }
-        });
+        const description = descEl?.textContent ?? undefined;
 
         // Phones from tel: links
         const phones = Array.from(document.querySelectorAll('a[href^="tel:"]'))
@@ -408,18 +476,19 @@ export async function scrapeListingDetail(ctx: BrowserContext, target: ScrapeTar
 
         const postedAt = document.querySelector('meta[property="article:published_time"],meta[itemprop="datePublished"],meta[name="datePublished"]')?.getAttribute('content');
 
-        return { h1, priceText, description, photos: imgs, phones, postedAt };
+        return { h1, priceText, description, phones, postedAt };
       });
 
-      if (!domData.h1) return null;
+      if (!domData.h1) throw new Error(`Khmer24 detail has no listing title: ${url}`);
 
       listing = {
         title: domData.h1,
-        description: domData.description,
+        description: domData.description?.trim() ?? '',
         raw_text: domData.description,
         source_title: domData.h1,
+        source_text_origin: 'khmer24_dom_detail',
         price: parseRawPrice(domData.priceText),
-        currency: 'USD',
+        currency: /KHR|៛/i.test(domData.priceText) ? 'KHR' : 'USD',
         source_price: parseRawPrice(domData.priceText),
         ...(parseRawPrice(domData.priceText) ? {
           source_price_origin: 'khmer24_dom_header' as const,
@@ -430,7 +499,7 @@ export async function scrapeListingDetail(ctx: BrowserContext, target: ScrapeTar
         category: target.category,
         location: undefined,
         city: target.city,
-        photos: domData.photos,
+        photos,
         phone: domData.phones[0] || undefined,
         posted_at: originalPostedAt ?? khmer24PublishedAt(domData.postedAt),
         url,
@@ -450,9 +519,6 @@ export async function scrapeListingDetail(ctx: BrowserContext, target: ScrapeTar
         }
       }
     }
-  } catch (err: unknown) {
-    if (err instanceof Khmer24SessionExpiredError || isKhmer24BrowserClosedError(err)) throw err;
-    console.warn(`⚠️  [Detail Scraper] Error on ${url}:`, err instanceof Error ? err.message : String(err));
   } finally {
     await page.close().catch(() => {});
     await new Promise(r => setTimeout(r, Math.random() * 2000 + 1000)); // Gentle jitter
@@ -463,11 +529,20 @@ export async function scrapeListingDetail(ctx: BrowserContext, target: ScrapeTar
 
 // ─── Target Scraper ───────────────────────────────────────────────────────────
 
+/**
+ * Called once per validated feed, before any detail navigation, including on
+ * browser recovery. The count includes IDs later excluded by date or liveness.
+ * A caller can reserve its remaining collection budget here and throw to abort.
+ */
+export type Khmer24DiscoveryCallback = (count: number) => void | Promise<void>;
+
 export async function scrapeTargetWithBrowser(
   browser: Browser,
   target: ScrapeTarget,
   maxListings = 15,
-  days?: 14,
+  days?: 2 | 14,
+  fullCoverage = false,
+  onDiscovery?: Khmer24DiscoveryCallback,
 ): Promise<RawListing[]> {
   console.log(`\n🔎 Scraping [${target.name}]...`);
   const listings: RawListing[] = [];
@@ -476,28 +551,28 @@ export async function scrapeTargetWithBrowser(
 
   const contextOptions: Parameters<Browser['newContext']>[0] = {};
 
-  if (fs.existsSync(K24_SESSION_PATH)) {
-    contextOptions.storageState = K24_SESSION_PATH;
-  }
+  const storageState = khmer24StorageState(K24_SESSION_PATH);
+  if (storageState) contextOptions.storageState = storageState;
 
   const ctx = await browser.newContext(contextOptions);
 
   try {
     // 1. Get raw URLs from feed
-    const urls = await fetchListingUrlsFromFeed(ctx, target, maxListings, days);
+    const urls = await fetchListingUrlsFromFeed(ctx, target, maxListings, days, fullCoverage);
+    await onDiscovery?.(urls.length);
     console.log(`  🔗 Found ${urls.length} raw URLs in feed.`);
 
     // 2. Process each URL
     for (const url of urls) {
       console.log(`  📄 Processing: ${url.split('/').pop()}`);
-      const listing = await scrapeListingDetail(ctx, target, url, days === 14);
+      const listing = await scrapeListingDetail(ctx, target, url, days !== undefined || fullCoverage);
       if (listing) {
-        if (days === 14 && !isKhmer24OriginalWithinDays(listing.posted_at, days)) {
+        if (days !== undefined && !isKhmer24OriginalWithinDays(listing.posted_at, days)) {
           staleCount++;
           console.log(`  ⏳ Skipping original post outside ${days}-day window (${listing.posted_at}): ${url.split('/').pop()}`);
           continue;
         }
-        if (days !== 14 && isStaleKhmer24Original(listing.posted_at)) {
+        if (days === undefined && isStaleKhmer24Original(listing.posted_at)) {
           staleCount++;
           console.log(`  ⏳ Skipping original post over 30 days old (${listing.posted_at}): ${url.split('/').pop()}`);
           continue;
@@ -522,14 +597,16 @@ export async function scrapeTargetWithBrowser(
 export async function scrapeTargetWithRecovery(
   target: ScrapeTarget,
   maxListings = 15,
-  launchBrowser: () => Promise<CamoufoxBrowser> = () => launchCamoufox({ headless: true, devicePath: K24_DEVICE_PATH }),
-  days?: 14,
+  launchBrowser: () => Promise<CamoufoxBrowser> = () => launchKhmer24Camoufox({ headless: true, devicePath: K24_DEVICE_PATH }),
+  days?: 2 | 14,
+  fullCoverage = false,
+  onDiscovery?: Khmer24DiscoveryCallback,
 ): Promise<RawListing[]> {
   for (let attempt = 0; attempt < 2; attempt++) {
     let handle: CamoufoxBrowser | null = null;
     try {
       handle = await launchBrowser();
-      return await scrapeTargetWithBrowser(handle.browser, target, maxListings, days);
+      return await scrapeTargetWithBrowser(handle.browser, target, maxListings, days, fullCoverage, onDiscovery);
     } catch (err: unknown) {
       if (attempt !== 0 || !isKhmer24BrowserClosedError(err)) throw err;
       console.warn(`⚠️  [Khmer24] Camoufox closed while scraping ${target.name}; restarting this category once.`);
@@ -577,7 +654,7 @@ export function classifyKhmer24Listing(enriched: RawListing | undefined): NonNul
 
 export async function enrichListingsWithLLM(
   listings: RawListing[],
-  options: { inclusive?: boolean } = {},
+  options: { inclusive?: boolean; savedSource?: boolean; onAttempt?: ListingExtractionObserver; onRetry?: ListingRetryObserver } = {},
 ): Promise<RawListing[]> {
   if (listings.length === 0) return listings;
 
@@ -586,8 +663,10 @@ export async function enrichListingsWithLLM(
   const candidates = listings.flatMap((original, originalIndex) => {
     // Preserve the verbatim source heading before the AI replaces title with
     // its English rendering; downstream room checks need the original heading.
-    const listing = { ...original, source_title: original.source_title ?? original.title };
-    const spamCheck = isNonRealEstateSpam(listing.title ?? '', listing.description ?? '');
+    const freshSource = !options.savedSource && !original.source_text_origin && isUnenrichedKhmer24Listing(original);
+    const listing = { ...original, source_title: original.source_title ?? (freshSource ? original.title : undefined) };
+    const sourceBody = original.raw_text ?? (freshSource && original.source_title === undefined ? original.description : undefined);
+    const spamCheck = isNonRealEstateSpam(listing.source_title ?? '', sourceBody ?? '');
     if (spamCheck.isSpam) {
       console.log(`  ⏩ [Skipped - Spam] "${(listing.title ?? '').slice(0, 40)}": ${spamCheck.reason}`);
       if (options.inclusive) {
@@ -598,22 +677,24 @@ export async function enrichListingsWithLLM(
       }
       return [];
     }
-    return [{ listing, originalIndex }];
+    return [{ listing, originalIndex, sourceBody }];
   });
 
   const llmResults = new Map<number, LLMExtractedListing>();
   for (let i = 0; i < candidates.length; i += LLM_BATCH_SIZE) {
     const chunk = candidates.slice(i, i + LLM_BATCH_SIZE);
-    const batchInput = chunk.map(({ listing }, idx) => ({
+    const batchInput = chunk.map(({ listing, sourceBody }, idx) => ({
       id: i + idx,
       // Use the source post, not a potentially normalized/translated display
       // description, when extracting facts or verifying literal room counts.
-      text: `${listing.source_title ?? listing.title ?? ''}\n\n${listing.raw_text ?? listing.description ?? ''}`.trim(),
+      text: `${listing.source_title ?? ''}\n\n${sourceBody ?? ''}`.trim(),
       platformMetadata: {
         ...(listing.source_price != null ? { asking_price: listing.source_price } : {}),
         ...(listing.source_price_currency ? { asking_currency: listing.source_price_currency } : {}),
         ...(listing.source_price_origin ? { asking_price_origin: listing.source_price_origin } : {}),
-        ...(listing.location ? { platform_location: listing.location } : {}),
+        // The JSON-LD seller address is retained for provenance. It may describe
+        // the seller's office, and listing.location may be a previous AI output.
+        // Neither can independently establish the property's location.
         ...(listing.category ? { platform_category: listing.category } : {}),
         ...(listing.bedrooms != null ? { platform_bedrooms: String(listing.bedrooms) } : {}),
         ...(listing.bathrooms != null ? { platform_bathrooms: String(listing.bathrooms) } : {}),
@@ -627,6 +708,8 @@ export async function enrichListingsWithLLM(
       const batchResult = await extractListingsBatchWithLLM(
         batchInput,
         KHMER24_EXTRACTION_HINTS,
+        options.onAttempt ? (id, attempt) => options.onAttempt!(candidates[Number(id)]!.originalIndex, attempt) : undefined,
+        options.onRetry ? (id, retryAt) => options.onRetry!(candidates[Number(id)]!.originalIndex, retryAt) : undefined,
       );
       for (const [id, llm] of batchResult) {
         llmResults.set(Number(id), llm);
@@ -637,11 +720,11 @@ export async function enrichListingsWithLLM(
   }
 
   const enriched: RawListing[] = [];
-  const fallbackDescription = (listing: RawListing, values: {
+  const fallbackDescription = (listing: RawListing, sourceBody: string | undefined, values: {
     propertyType?: string | null; category?: string | null;
     bedrooms?: number | string | null; bathrooms?: number | string | null;
   } = {}) => factualListingFallback({
-    sourceText: `${listing.source_title ?? listing.title ?? ''}\n${listing.raw_text ?? listing.description ?? ''}`,
+    sourceText: `${listing.source_title ?? ''}\n${sourceBody ?? ''}`,
     propertyType: values.propertyType ?? listing.property_type,
     category: values.category ?? listing.category,
     bedrooms: typeof (values.bedrooms === undefined ? listing.bedrooms : values.bedrooms) === 'number'
@@ -649,12 +732,12 @@ export async function enrichListingsWithLLM(
     bathrooms: typeof (values.bathrooms === undefined ? listing.bathrooms : values.bathrooms) === 'number'
       ? Number(values.bathrooms === undefined ? listing.bathrooms : values.bathrooms) : null,
   });
-  candidates.forEach(({ listing, originalIndex }, idx) => {
+  candidates.forEach(({ listing, originalIndex, sourceBody }, idx) => {
     const llm = llmResults.get(idx);
     if (!llm) {
       const unclassified: RawListing = {
         ...listing,
-        description: fallbackDescription(listing),
+        description: fallbackDescription(listing, sourceBody),
         review_status: 'pending',
         review_reason: 'LLM extraction unavailable',
         ...(options.inclusive ? { is_real_estate: null } : {}),
@@ -706,30 +789,14 @@ export async function enrichListingsWithLLM(
     const category = (categoryFromPropertyType(propertyType)
       ?? (llm.category ? llm.category : listing.category)) as PropertyCategory | undefined;
 
-    const location = listing.location || llm.location || undefined;
-
-    // Khmer24's own province filter (the page we scraped this listing from) is
-    // NOT always accurate — ads get cross-posted or mis-tagged on Khmer24's side,
-    // so a "Siem Reap" browse page can still surface a Phnom Penh property. The
-    // structured district/sangkat we extracted (JSON-LD street address, or the
-    // AI's `location`) is the ground truth. Cross-check it against the canonical
-    // location table and correct the city when it confidently resolves to the
-    // OTHER city.
-    let city = listing.city;
-    if (location) {
-      const canonical = findCanonicalLocation(location);
-      if (canonical && canonical.city !== city) {
-        console.log(
-          `  🌍 [City Fix] "${(listing.title ?? '').slice(0, 40)}" location "${location}" resolves to ${canonical.city}, not scraped ${city}. Correcting.`,
-        );
-        city = canonical.city;
-      }
-    }
+    const location = khmer24SourceSangkat(listing.source_title, listing.raw_text) ?? undefined;
+    const sourceText = [listing.source_title, listing.raw_text].filter(Boolean).join('\n');
+    const city = location || sourceAssertsSiemReapPropertyCity(sourceText) ? 'siem_reap' : listing.city;
 
     const result: RawListing = {
       ...listing,
       title: llm.title_en?.trim() || listing.title,
-      description: llm.description_en?.trim() || fallbackDescription(listing, {
+      description: llm.description_en?.trim() || fallbackDescription(listing, sourceBody, {
         propertyType, category,
         bedrooms: canonicalFacts ? canonicalFacts.bedrooms : llm.bedrooms ?? listing.bedrooms,
         bathrooms: canonicalFacts ? canonicalFacts.bathrooms : llm.bathrooms ?? listing.bathrooms,
@@ -758,13 +825,17 @@ export async function enrichListingsWithLLM(
       cleaning: canonicalFacts ? llm.cleaning ?? undefined : llm.cleaning ?? listing.cleaning,
       restrictions: canonicalFacts ? llm.restrictions : (llm.restrictions && llm.restrictions.length > 0) ? llm.restrictions : listing.restrictions,
       pet_friendly: canonicalFacts ? llm.pet_friendly : llm.pet_friendly ?? listing.pet_friendly,
-      marketing_landmarks: (llm.marketing_landmarks && llm.marketing_landmarks.length > 0) ? llm.marketing_landmarks : listing.marketing_landmarks,
-      amenities: (llm.discovered_amenities && llm.discovered_amenities.length > 0) ? llm.discovered_amenities : listing.amenities,
+      marketing_landmarks: canonicalFacts ? canonicalFacts.marketing_landmarks :
+        (llm.marketing_landmarks && llm.marketing_landmarks.length > 0) ? llm.marketing_landmarks : listing.marketing_landmarks,
+      amenities: canonicalFacts ? canonicalFacts.discovered_amenities :
+        (llm.discovered_amenities && llm.discovered_amenities.length > 0) ? llm.discovered_amenities : listing.amenities,
       review_status: reviewStatus,
       review_reason: reviewReason,
       is_real_estate: llm.is_real_estate,
       deposit_months: canonicalFacts ? canonicalFacts.deposit_months ?? undefined : listing.deposit_months,
-      listing_facts_json: llm.canonical_facts ? JSON.stringify(llm.canonical_facts) : listing.listing_facts_json,
+      listing_facts_json: canonicalFacts ? JSON.stringify({ ...canonicalFacts,
+        sangkat: location ?? null, explicit_location: location ?? null,
+      }) : listing.listing_facts_json,
     };
     enriched.push(result);
     if (options.inclusive) inclusiveResults.set(originalIndex, result);
@@ -773,7 +844,7 @@ export async function enrichListingsWithLLM(
   console.log(`  ✅ AI enrichment complete: ${enriched.length}/${listings.length} listings kept (rewritten to English).`);
   return options.inclusive
     ? listings.map((listing, index) => inclusiveResults.get(index) ?? {
-      ...listing, description: fallbackDescription(listing),
+      ...listing, description: fallbackDescription(listing, listing.raw_text),
       is_real_estate: null, review_status: 'pending', review_reason: 'LLM extraction unavailable',
     })
     : enriched;
@@ -836,7 +907,7 @@ export async function runKhmer24FreshnessSweep(
 
   const getBrowser = async (): Promise<Browser> => {
     if (!browserHolder.camoufox) {
-      browserHolder.camoufox = await launchCamoufox({ headless: true, devicePath: K24_DEVICE_PATH });
+      browserHolder.camoufox = await launchKhmer24Camoufox({ headless: true, devicePath: K24_DEVICE_PATH });
     }
     return browserHolder.camoufox.browser;
   };
@@ -848,7 +919,8 @@ export async function runKhmer24FreshnessSweep(
       try {
         const browser = await getBrowser();
         const contextOptions: { storageState?: string } = {};
-        if (fs.existsSync(K24_SESSION_PATH)) contextOptions.storageState = K24_SESSION_PATH;
+        const storageState = khmer24StorageState(K24_SESSION_PATH);
+        if (storageState) contextOptions.storageState = storageState;
         const ctx = await browser.newContext(contextOptions);
         try {
           const page = await ctx.newPage();
@@ -900,7 +972,7 @@ export async function runKhmer24FreshnessSweep(
 export interface RunKhmer24Options {
   limitListings?: number;
   /** Khmer24 last-14-days feed + strict original publication date cutoff. */
-  days?: 14;
+  days?: 2 | 14;
   noEnrich?: boolean;
   targetIndex?: number;
   dumpRaw?: string;
@@ -948,7 +1020,7 @@ export async function runKhmer24Scraper(
   let totalInserted = 0;
   let totalDuplicates = 0;
   let totalErrors = 0;
-  const maxListings = options.limitListings ?? (options.days === 14 ? 250 : 10);
+  const maxListings = options.limitListings ?? (options.days !== undefined ? 250 : 10);
 
   try {
     if (options.remote) {

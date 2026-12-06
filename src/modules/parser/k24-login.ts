@@ -1,104 +1,82 @@
-/**
- * Khmer24 Manual Login & Session Saver
- *
- * Launches a non-headless Chromium browser with stealth plugins enabled,
- * allowing the user to log in manually to Khmer24 (via phone/SMS, email, or Google/Facebook).
- * Once logged in, saves the session cookies and localStorage to `./data/k24_session.json`
- * for the automated headless scraper to reuse.
- *
- * When authenticated on Khmer24, poster phone numbers are displayed in full
- * without the "Show Phone Number" mask (012248XXX -> 012248999).
- */
-
-import path from 'path';
-import fs from 'fs';
-import readline from 'readline';
-import { launchCamoufox } from './camoufox-server';
+/** Attended Khmer24 login with atomic, site-scoped session persistence. */
+import path from 'node:path';
+import fs from 'node:fs';
+import type { BrowserContext } from 'playwright';
+import { launchKhmer24Camoufox } from './khmer24-browser';
 import { attachTrafficGuard } from './traffic-guard';
 
 export const K24_SESSION_PATH = path.join(process.cwd(), 'data', 'k24_session.json');
 export const K24_DEVICE_PATH = path.join(process.cwd(), 'data', 'k24_device.json');
 
-async function waitForEnterOrTimeout(timeoutMs: number): Promise<void> {
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-  });
+type SessionState = Awaited<ReturnType<BrowserContext['storageState']>>;
 
-  return new Promise<void>((resolve) => {
-    const timer = setTimeout(() => {
-      rl.close();
-      resolve();
-    }, timeoutMs);
+function isKhmer24Domain(domain: string): boolean {
+  return domain === 'khmer24.com' || domain.endsWith('.khmer24.com');
+}
 
-    rl.question(
-      '\n👉 When you have finished logging in, press [ENTER] here to save session (or wait 120s)...\n',
-      () => {
-        clearTimeout(timer);
-        rl.close();
-        resolve();
-      },
-    );
-  });
+export function saveAuthenticatedK24Session(destination: string, authenticated: boolean, state: SessionState): void {
+  if (!authenticated) throw new Error('Khmer24 authentication was not verified');
+  const scopedState = {
+    cookies: state.cookies.filter(cookie => isKhmer24Domain(cookie.domain)),
+    origins: state.origins.filter(origin => {
+      const url = new URL(origin.origin);
+      return url.protocol === 'https:' && isKhmer24Domain(url.hostname);
+    }),
+  };
+  if (!scopedState.cookies.length && !scopedState.origins.some(origin => origin.localStorage.length)) {
+    throw new Error('No Khmer24 session storage available');
+  }
+  const directory = path.dirname(destination);
+  const staging = fs.mkdtempSync(path.join(directory, '.k24-session-'));
+  try {
+    const next = path.join(staging, 'next.json');
+    fs.writeFileSync(next, JSON.stringify(scopedState), { mode: 0o600, flag: 'wx' });
+    if (fs.existsSync(destination)) {
+      const previous = path.join(staging, 'previous.json');
+      fs.writeFileSync(previous, fs.readFileSync(destination), { mode: 0o600, flag: 'wx' });
+      fs.renameSync(previous, destination + '.previous');
+    }
+    fs.renameSync(next, destination);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
 }
 
 export async function runK24Login(): Promise<void> {
-  console.log('═══════════════════════════════════════════════════════════════');
-  console.log('🔑 Khmer24 Manual Login & Session Saver — HomEasy');
-  console.log('═══════════════════════════════════════════════════════════════');
-  console.log(`📁 Session file destination: ${K24_SESSION_PATH}\n`);
-
-  // Ensure data directory exists
-  const dataDir = path.dirname(K24_SESSION_PATH);
-  if (!fs.existsSync(dataDir)) {
-    fs.mkdirSync(dataDir, { recursive: true });
-  }
-
-  console.log('🌐 Launching browser window...');
-  const camoufox = await launchCamoufox({ headless: false, devicePath: K24_DEVICE_PATH });
-  const context = await camoufox.browser.newContext(
-    fs.existsSync(K24_SESSION_PATH) ? { storageState: K24_SESSION_PATH } : undefined,
-  );
-  const page = await context.newPage();
-
+  fs.mkdirSync(path.dirname(K24_SESSION_PATH), { recursive: true });
+  if (fs.existsSync(K24_SESSION_PATH)) fs.chmodSync(K24_SESSION_PATH, 0o600);
+  const camoufox = await launchKhmer24Camoufox({ headless: false, devicePath: K24_DEVICE_PATH });
+  let context: BrowserContext | undefined;
   try {
+    context = await camoufox.browser.newContext(
+      fs.existsSync(K24_SESSION_PATH) ? { storageState: K24_SESSION_PATH } : undefined,
+    );
+    const page = await context.newPage();
     await attachTrafficGuard(page, { allowStylesheets: true });
-    console.log('🔗 Navigating to https://www.khmer24.com/en/login ...');
-    await page.goto('https://www.khmer24.com/en/login', {
+    const navigation = await page.goto('https://www.khmer24.com/en/login', {
       waitUntil: 'domcontentloaded',
-      timeout: 30000,
+      timeout: 30_000,
     });
-
-    console.log('⏳ Please log into your Khmer24 account in the browser window.');
-
-    // Wait for user to log in manually (up to 120s or on Enter press)
-    await waitForEnterOrTimeout(120000);
-
-    // Save storage state (cookies + localStorage)
-    console.log('\n💾 Saving session state...');
-    await context.storageState({ path: K24_SESSION_PATH });
-
-    if (fs.existsSync(K24_SESSION_PATH)) {
-      const stats = fs.statSync(K24_SESSION_PATH);
-      console.log(`✅ Session saved successfully to ${K24_SESSION_PATH} (${stats.size} bytes)`);
-      console.log('🎉 Full phone numbers will now be unmasked automatically during scraping!\n');
-    } else {
-      console.error('❌ Failed to create session file.');
+    if (!navigation || navigation.status() >= 400) {
+      throw new Error(`Khmer24 login HTTP ${navigation?.status() ?? 'unknown'}`);
     }
-  } catch (err: unknown) {
-    console.error('❌ Error during Khmer24 login:', err instanceof Error ? err.message : String(err));
+    console.log('Log in manually in the Khmer24 browser window. The session is saved after the account menu appears (5 minute limit).');
+    await page.waitForFunction(() => {
+      if (!['www.khmer24.com', 'khmer24.com'].includes(location.hostname) || /\/login(?:\/|$)/.test(location.pathname)) return false;
+      const avatar = document.querySelector('header [role="button"] img[alt]');
+      return Boolean(avatar?.getAttribute('alt')?.trim());
+    }, undefined, { timeout: 300_000 });
+    saveAuthenticatedK24Session(K24_SESSION_PATH, true, await context.storageState());
+    console.log('Verified Khmer24 account menu and saved site session securely.');
   } finally {
-    await context.close().catch(() => {});
+    await context?.close().catch(() => {});
     await camoufox.close().catch(() => {});
   }
 }
 
 if (require.main === module) {
-  runK24Login()
-    .then(() => process.exit(0))
-    .catch((err) => {
-      console.error('💥 Fatal:', err);
-      process.exit(1);
-    });
+  runK24Login().catch((err: unknown) => {
+    console.error('Khmer24 login failed:', err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  });
 }
-

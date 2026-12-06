@@ -1,13 +1,13 @@
 # Repository-native agent harness protocol
 
-Updated 2026-10-21. Purpose: prevent context loss, unsafe concurrent writes, and unverified completion. Works with one Codex agent or native subagents; optional tools must follow the same owner-approved workflow.
+Updated 2026-12-03. Purpose: prevent context loss, unsafe concurrent writes, and unverified completion. Works with one Codex agent or native subagents; optional tools must follow the same owner-approved workflow.
 
 ## Intake
 
-1. Read root `AGENTS.md`, `current_context.md`, `project_progress.md`, `decisions.md` and `latest_session_work.md` in that order. Read architecture, roadmap and dated history only as task demands; search archived logs by targeted heading/ID rather than loading them all. Inspect `git status` before editing. Confirm which branch/dirty files belong to prior work; never clean/reset them blindly.
+1. Read root `AGENTS.md` and `current_context.md`, then `project_progress.md` and `latest_session_work.md`; retrieve only relevant rows in `decisions.md`. If already in context, do not load these again. Read architecture, roadmap and dated history only as task demands; search archived logs by targeted heading/ID rather than loading them all. Inspect `git status` before editing. Confirm which branch/dirty files belong to prior work; never clean/reset them blindly.
 2. State the goal, constraints, acceptance criteria and impact radius. Reconstruct actual behavior by reading implementation + tests, not just the docs. Treat docs as durable context that may be stale.
    Before expanding the approved task or adding a prerequisite, verify its necessity against `decisions.md` and `project_progress.md`. If a material assumption is uncertain, stop **that branch** and ask the owner the specific question, with the reason and consequences. An agent's inferred precaution is not an owner-approved gate. Generic "continue" means the next agreed priority, not a new initiative. Continue independent work inside the agreed scope.
-3. Split significant tasks into focused steps. Independent native subagents may inspect, test or review isolated scopes; designate one writer per file and one coordinating integrator. Preserve a single shared acceptance checklist.
+3. Split significant tasks into focused steps using the goal format below. Independent native subagents may inspect, test or review isolated scopes; designate one writer per file and one coordinating integrator. Preserve a single shared acceptance checklist.
 
 ## Execution & evidence
 
@@ -21,6 +21,23 @@ Updated 2026-10-21. Purpose: prevent context loss, unsafe concurrent writes, and
 
 ## Durable checkpoint / exit
 
-- `project_progress.md` owns the last verified phase status and next priority (single source of truth). `decisions.md` contains accepted constraints. `project_diary.md` and `history/` preserve older evidence. Keep `latest_session_work.md` bounded to the current session and immediate prior checkpoint: changed files, verified commands/results, findings, remaining risk, exact next action. Archive its previous content before replacing it. Do not duplicate production totals in other living documents.
+- `project_progress.md` owns the last verified phase status and next priority (single source of truth). `decisions.md` contains accepted constraints. `project_diary.md` and `history/` preserve older evidence. Keep `latest_session_work.md` at most 5 KB UTF-8 (leaving room for the hook preamble), bounded to the current session and immediate prior checkpoint: changed files, verified commands/results, findings, remaining risk, exact next action. Archive its previous content before replacing it. Do not duplicate production totals in other living documents.
 - Update only the relevant owning files after significant work and before a conversation/context handoff. Include date, command outcomes, exact source file paths, and whether a live operation happened. Link to lengthy reports and archived evidence instead of pasting transcripts. Do not report tests as passed without running them. If a gate is blocked, state why.
 - Keep instructions concise and link to code/tests rather than copying long source. New agent should be able to continue from disk without needing previous chat history.
+
+## Context compaction recovery (2026-11-22)
+
+- Before a lengthy task checkpoint or handoff, update the short `latest_session_work.md` with the current objective, actual verified results, remaining work and the precise continuation action. Older detail belongs in `history/` with its index. `project_progress.md` owns the approved order and verified phase state.
+- The global Codex `SessionStart` hook for `source=compact` invokes `scripts/codex/restore_checkpoint.py`. The Dec 1 global refactor already generalized checkpoint selection: nearest PROJECT_STATUS.md in a project (or enclosing Git project status), otherwise agent_docs/latest_session_work.md. Homeasy uses the latter. Total injected context is at most 6000 UTF-8 bytes; the hook is read-only and silent without a checkpoint. Duplicate automatic Serena activation and Superpowers full-text bootstrap were removed in that refactor. Agents use relevant skills and verify/activate Serena as needed, without repeat initialization after compaction.
+- After compaction, use the injected checkpoint and retained task scope, then inspect only changed or missing evidence. Check for a newer user request before resuming older work. Never restart a project-wide audit, repeat settled diagnostic findings, or create another memory store simply because the model compacted its context.
+- Focused regression command is `python3 -m unittest -v tests/test_codex_restore_checkpoint.py`. The local simulated input/output test proves script behavior; actual Codex injection requires a genuine compact lifecycle and hook trust. If the hook is untrusted or rejected, report that condition.
+
+## Task and subtask format (2026-12-03)
+
+For significant work use the KV-STO goal pattern: objective, approved scope, verified starting evidence, needed tools, ordered stages, concrete deliverables/acceptance, safety boundaries and completion criteria. Use native Goal when available and appropriate for an active execution task. The MVP execution specification is [goal_mvp_acceptance.md](goal_mvp_acceptance.md); project_progress.md remains the authority on order. A plan or Goal does not expand owner authorization.
+
+- Coordinator performs tool discovery once as needed. Test actual availability of tools used; record failure and fallback. Avoid initializing unrelated tools or spending an implementation turn on a new tooling audit.
+- Delegate genuinely independent tasks with a small self-contained brief: desired result, exact inputs (paths/sections/symbols), allowed writes and scope, relevant constraints, acceptance checks and output format. Load only task-relevant Serena memories via core. Do not forward complete history, large audit reports or full inherited context unnecessarily; prefer a short handoff and references. One integrator owns canonical checkpoints.
+- Executors report outcomes, actual tests, evidence paths, changes and remaining blockers. Use bounded tool output; preserve full logs/reports on disk and retrieve specific ranges only when needed. Reviewers receive the diff, acceptance checks and targeted evidence. Independent work can run in parallel; dependent decisions and conflicting edits are sequential.
+- At each milestone keep the current objective, completed checks and next action at the top of the handoff. Archive full previous evidence with its checksum before replacing it. Keep project_progress.md compact and move superseded detail to history; decisions.md is searched by topic/date. Keep Codex Memories enabled and Serena core as a navigation index; neither duplicates current status.
+- Before calling a task complete, compare the outcome to its explicit acceptance criteria, confirm actual evidence and record open gates. Measure context usage/compactions/time only on comparable real work; checkpoint byte savings alone do not establish token or time savings.

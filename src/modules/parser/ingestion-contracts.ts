@@ -49,11 +49,15 @@ export interface SourceRunContext {
   ingestionMethod: IngestionMethod;
   dryRun?: boolean;
   observedAt?: string;
+  /** Stable acquisition provenance, preserved across scheduled delivery attempts. */
+  acquisition?: { runId: string; batchId: string; acquiredAt: string };
   parserVersion?: string;
+  /** Retry only this exact saved version; never record a new source observation. */
+  retrySourceVersion?: { id: number; contentHash: string | null; mediaHash: string | null; payload: string; processingRunId?: number; claimToken?: string };
   /** Internal mode for already-acquired bounded batches: buffer first, then transact DB writes. */
   atomicDbStage?: boolean;
-  /** Internal recursion marker: this batch is already running inside its DB savepoint. */
-  atomicDbStageActive?: boolean;
+  /** Check and commit a delivery receipt in the same transaction as ingestion. */
+  atomicDbReceipt?: { check: () => void; commit: (result: IngestionBatchResult) => void };
 }
 
 export interface SourceAdapter<T = unknown> {

@@ -10,6 +10,7 @@
  */
 import { CAMBODIA_LOCATIONS, getFilterSangkat } from '../../config/locations';
 import { CANONICAL_AMENITIES } from '../../config/amenities';
+import { CAMBODIA_LANDMARKS } from '../../config/landmarks';
 import { sourceRoomCounts } from './source-room-counts';
 
 export const LISTING_CATEGORIES = ['apartment', 'house', 'room', 'hotel'] as const;
@@ -231,6 +232,11 @@ function reconciledSangkat(source: string, platformLocation: unknown): string | 
     : null;
 }
 
+/** Khmer24 seller addresses and previously enriched locations are not property evidence. */
+export function khmer24SourceSangkat(sourceTitle?: string | null, rawText?: string | null): string | null {
+  return reconciledSangkat([sourceTitle, rawText].filter(Boolean).join('\n'), undefined);
+}
+
 /** Explicit source heading outranks an AI-generated property-type label. */
 function propertyTypeFromSourceHeading(source: string): ListingPropertyType | null {
   const heading = source.trim().split(/\r?\n/, 1)[0] ?? '';
@@ -359,13 +365,236 @@ function sourceExplicitDepositAmount(text: string): number | null {
   return candidates.size === 1 ? [...candidates][0]! : null;
 }
 
+function splitFactClauses(text: string): string[] {
+  return text.split(/\r?\n|;|(?<!\bapprox\.)(?<!\bsq\.)(?<!\bкв\.)(?<=[.!?])\s+/iu);
+}
+
+/** Recover claims only within the advertised property's scope. A separate
+ * office or named-unit section is ambiguous without a new property heading. */
+function propertyClauses(text: string): string[] {
+  const namedUnit = /\b(?:villa|apartment|house|unit)\s+([A-Z]|\d+)\s*(?=[:.]|for rent\b|has\b|with\b)/gi;
+  const namedUnits = new Set(Array.from(text.matchAll(namedUnit), match => match[1]!.toLowerCase()));
+  if (namedUnits.size > 1) return [];
+  const advertisedUnit = /\b(?:villa|apartment|house|unit)\s+([A-Z]|\d+)\s+for rent\b/i.exec(text)?.[1]?.toLowerCase();
+  const foreignScope = /\b(?:other (?:unit|property)|another (?:unit|property)|(?:our|agency|agent|sales)\s+office|neighbou?r(?:['’]s|ing)|adjacent)\b|(?:^|\s)друг[а-яё]+ квартир[а-яё]*/iu;
+  const clauses: string[] = [];
+  for (const clause of splitFactClauses(text)) {
+    const unrelatedUnit = Array.from(clause.matchAll(namedUnit)).some(match => match[1]!.toLowerCase() !== advertisedUnit);
+    if (foreignScope.test(clause) || unrelatedUnit) {
+      // A heading can govern following lines, whose subject is then unknown.
+      if (/[:：]\s*$/.test(clause)) break;
+      continue;
+    }
+    clauses.push(...clause.split(/,?\s+\b(?:but|however)\b[:,]?\s+(?!not\s+(?:included|available|provided|allowed)\b)|,\s*(?=(?:no|without|pets? not allowed)\b)/iu));
+  }
+  return clauses;
+}
+
+function negativeFact(clause: string): boolean {
+  return /\b(?:no|without|not|none|unavailable|optional|on request|extra charge|(?:for )?sale separately)\b|(?:^|\s)(?:без|нет|не входит|за доплату)|(?:មិនមាន|គ្មាន)/iu.test(clause);
+}
+
+function affirmativeClauses(text: string): string[] {
+  return propertyClauses(text).filter(clause => !negativeFact(clause));
+}
+
+function explicitAppliance(id: 'air_conditioner' | 'washing_machine', text: string): boolean {
+  const pattern = id === 'air_conditioner'
+    ? /\b(?:a\s*\/\s*c|air[ -]?condition(?:ers?|ing|ed)|ac)\b|ម៉ាស៊ីនត្រជាក់|(?<!\p{L})кондиционер(?:ы|ом|ами|ов)?(?!\p{L})/iu
+    : /\b(?:washing\s+machines?|laundry\s+machines?|washers?)\b|ម៉ាស៊ីនបោកខោអាវ|(?<!\p{L})стиральн(?:ая|ые|ой|ых|ую)\s+машин(?:а|ы|ой|у)?(?!\p{L})/iu;
+  const mentions = propertyClauses(text).flatMap(clause =>
+    clause.split(/,\s*(?=(?![^,;.!?\n]*\b(?:no|not|without)\b)[^,;.!?\n]+\b(?:included|available|provided)\b)/iu)
+  ).filter(clause => {
+    // AC can also denote alternating current rather than an appliance.
+    if (id === 'air_conditioner' && /\b(?:ac\s*\d+\s*v|\d+\s*v\s*ac|ac\s+power|ac\s*\/\s*dc)\b/i.test(clause)) return false;
+    return pattern.test(clause);
+  });
+  return mentions.length > 0 && !mentions.some(negativeFact);
+}
+
+function normalizeSourceDigits(text: string): string {
+  return text.replace(/[០-៩]/g, digit => String(digit.charCodeAt(0) - 0x17e0));
+}
+
+function landmarkAliasPattern(entry: typeof CAMBODIA_LANDMARKS[number]): string {
+  const aliases = [entry.canonicalName, entry.khmerName, ...entry.aliases]
+    .sort((a, b) => b.length - a.length)
+    .map(alias => {
+      const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return /[\u1780-\u17ff]/u.test(alias) ? escaped : `(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`;
+    });
+  return '(?:' + aliases.join('|') + ')';
+}
+
+function hasLandmarkAlias(name: string, text: string): boolean {
+  const entry = CAMBODIA_LANDMARKS.find(item => item.canonicalName === name);
+  return entry !== undefined && new RegExp(landmarkAliasPattern(entry), 'iu').test(text);
+}
+
+/** Recover only unambiguous distance claims to ordinary commercial reference
+ * points. Tourist landmarks and generic address mentions need model context. */
+const measurementQualifier = '(?:about|approximately|approx\\.?|around|roughly|up to|less than|more than|within|примерно|около|ប្រហែល|[~≈])';
+const distanceUnits = '(?:km|kilometers?|kilometres?|км|គីឡូម៉ែត្រ|m|meters?|metres?|ម៉ែត្រ|м)';
+const areaUnits = '(?:m²|m2|sqm|sq\\.?\\s*m|м²|м2|кв\\.?\\s*м|ម៉ែត្រការ៉េ)';
+const measurementAmount = '(?:\\d{1,3}(?:[, \\u00a0]\\d{3})+|\\d+)(?:[.,]\\d+)?';
+const rangeEndpoint = measurementAmount + '\\s*(?:(?:' + areaUnits + '|' + distanceUnits + ')\\s*)?';
+const rangePrefix = new RegExp('\\bbetween\\s+' + rangeEndpoint + '$', 'iu');
+
+/** Separate independently asserted measurements and descriptive features, but
+ * keep both endpoints of a between-and range within one claim. */
+function splitMeasurementClauses(clause: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  for (const separator of clause.matchAll(/,\s+(?=\D)|\s+(?:and|with)\s+/giu)) {
+    const end = separator.index!;
+    const next = end + separator[0].length;
+    const before = clause.slice(start, end);
+    if (/\band\b/i.test(separator[0]) && rangePrefix.test(before) && /^\d/.test(clause.slice(next))) continue;
+    parts.push(before);
+    start = next;
+  }
+  parts.push(clause.slice(start));
+  return parts;
+}
+
+type Measurement = { qualifier: 'exact' | 'approximate' | 'upper' | 'less' | 'more' | 'invalid'; value: number; end?: number };
+
+/** Parse the full quantity, including both range endpoints and their units. */
+function measurementPattern(unit: string): string {
+  return '(?:(?<qualifier>' + measurementQualifier + ')\\s*)?(?:(?<between>between)\\s+)?' +
+    '(?<first>' + measurementAmount + ')\\s*' +
+    '(?:(?:(?<firstUnit>' + unit + ')\\s*)?(?<separator>[-–—]|\\bto\\b|\\band\\b)\\s*' +
+    '(?<second>' + measurementAmount + ')\\s*)?(?<unit>' + unit + ')(?![\\p{L}\\p{N}])';
+}
+
+function measurementNumber(raw: string, unit: string, distance: boolean): number {
+  const compact = raw.replace(/[ \u00a0]/g, '');
+  const kilometers = distance && /^(?:km|kilo|км|គីឡូ)/iu.test(unit);
+  const grouped = /^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(compact);
+  const value = Number(grouped && !kilometers ? compact.replace(/,/g, '') : compact.replace(',', '.'));
+  return kilometers ? Math.round(value * 1e9) / 1e6 : value;
+}
+
+function parsedMeasurement(match: RegExpMatchArray, distance: boolean): Measurement {
+  const groups = match.groups!;
+  const invalid: Measurement = { qualifier: 'invalid', value: 0 };
+  if (Boolean(groups.between) !== (groups.separator?.toLowerCase() === 'and')) return invalid;
+  const value = measurementNumber(groups.first!, groups.firstUnit ?? groups.unit!, distance);
+  const end = groups.second === undefined ? undefined : measurementNumber(groups.second, groups.unit!, distance);
+  if (!Number.isFinite(value) || value <= 0 || (end !== undefined && (!Number.isFinite(end) || end < value))) return invalid;
+  const qualifier = groups.qualifier?.toLowerCase();
+  return { qualifier: !qualifier ? 'exact' : qualifier === 'less than' ? 'less' : qualifier === 'more than' ? 'more'
+    : ['up to', 'within'].includes(qualifier) ? 'upper' : 'approximate', value, end };
+}
+
+function sameMeasurement(a: Measurement, b: Measurement): boolean {
+  return a.qualifier !== 'invalid' && a.qualifier === b.qualifier && a.value === b.value && a.end === b.end;
+}
+
+function addMeasurement(values: Measurement[], measurement: Measurement): void {
+  if (!values.some(value => sameMeasurement(value, measurement))) values.push(measurement);
+}
+
+function exactMeasurement(values: Measurement[]): Measurement | undefined {
+  return values.length === 1 && values[0]?.qualifier === 'exact' && values[0].end === undefined ? values[0] : undefined;
+}
+
+function measurementClauses(text: string, sourceScoped: boolean): string[] {
+  const normalized = normalizeSourceDigits(text);
+  return (sourceScoped ? affirmativeClauses(normalized) : splitFactClauses(normalized)).flatMap(splitMeasurementClauses);
+}
+
+const marketReferences = CAMBODIA_LANDMARKS.filter(entry =>
+  ['phsar_leu', 'angkor_market', 'makro_sr'].includes(entry.id));
+
+function factualMarketDistances(text: string, sourceScoped = true): Map<string, Measurement[]> {
+  const results = new Map<string, Measurement[]>();
+  const distance = measurementPattern(distanceUnits);
+  for (const clause of measurementClauses(text, sourceScoped)) {
+    for (const entry of marketReferences) {
+      const name = landmarkAliasPattern(entry);
+      const relation = '(?:from|to|до|от|ពី|ទៅ)';
+      const patterns = [
+        new RegExp('(?<![\\d.,])' + distance + '\\s*' + relation + '\\s*' + name, 'giu'),
+        new RegExp(name + '\\s*[:：=-]\\s*' + distance, 'giu'),
+      ];
+      for (const pattern of patterns) {
+        for (const match of clause.matchAll(pattern)) {
+          const measurement = parsedMeasurement(match, true);
+          const values = results.get(entry.canonicalName) ?? [];
+          addMeasurement(values, measurement);
+          results.set(entry.canonicalName, values);
+        }
+      }
+    }
+  }
+  return results;
+}
+
+type AreaKind = 'plot' | 'building';
+
+/** Area labels must be explicit: a bare square-metre figure does not say
+ * whether the author means the land, building or another property. */
+function labelledAreas(text: string, sourceScoped = true): Record<AreaKind, Measurement[]> {
+  const result: Record<AreaKind, Measurement[]> = { plot: [], building: [] };
+  const labels: Record<AreaKind, string> = {
+    plot: '(?:land|plot|lot)\\s+(?:size|area)|площадь\\s+(?:участка|земли)|ទំហំដី',
+    building: '(?:villa|house|building|total floor)\\s+(?:size|area)|площадь\\s+(?:виллы|дома|здания)|ទំហំផ្ទះ',
+  };
+  const area = measurementPattern(areaUnits);
+  for (const clause of measurementClauses(text, sourceScoped)) {
+    for (const kind of ['plot', 'building'] as const) {
+      const noun = kind === 'plot' ? '(?:land|plot|lot)' : '(?:villa|house|building)';
+      const patterns = [
+        new RegExp('(?:' + labels[kind] + ')\\s*[:：=\\-]?\\s*(?:of\\s+)?' + area, 'giu'),
+        new RegExp('(?<![\\d.,])' + area + '\\s+' + noun + '\\b', 'giu'),
+      ];
+      for (const regex of patterns) for (const match of clause.matchAll(regex)) {
+        const measurement = parsedMeasurement(match, false);
+        addMeasurement(result[kind], measurement);
+      }
+    }
+  }
+  return result;
+}
+
+function reconcileMeasurementCopy(description: string, sourceText: string): string {
+  const areas = labelledAreas(sourceText);
+  const distances = factualMarketDistances(sourceText);
+  const supported = (source: Measurement[] | undefined, copy: Measurement[]): boolean =>
+    copy.length === 0 || (source?.length === 1 && copy.every(value => sameMeasurement(source[0]!, value)));
+  const conflicts = (clause: string): boolean => {
+    // Inspect the model's copy even if it includes foreign-scope prose. Only
+    // the original's evidence is subject to the property-scope filter.
+    const copyAreas = labelledAreas(clause, false);
+    for (const kind of ['plot', 'building'] as const) {
+      if (!supported(areas[kind], copyAreas[kind])) return true;
+    }
+    for (const [name, values] of factualMarketDistances(clause, false)) {
+      if (!supported(distances.get(name), values)) return true;
+    }
+    return false;
+  };
+  return splitFactClauses(description).flatMap(sentence => {
+    const parts = splitMeasurementClauses(sentence);
+    const retained = parts.filter(part => !conflicts(part));
+    return retained.length === parts.length ? [sentence] : retained;
+  }).map(sentence => sentence.trim()).filter(Boolean).join(' ');
+}
+
+function appendSourceDetails(description: string, details: string[]): string {
+  if (!details.length) return description;
+  const separator = description && !/[.!?]$/.test(description) ? '. ' : ' ';
+  return (description + separator + details.join('. ') + '.').trim();
+}
+
 /** Guard common over-specific amenities before they become user-facing badges. */
 function sourceSupportsAmenity(id: string, text: string): boolean {
   switch (id) {
     case 'air_conditioner':
-      return /\b(?:a\s*\/\s*c|air[ -]?condition(?:er|ing)|ac)\b/i.test(text);
+      return explicitAppliance(id, text);
     case 'ac_all_rooms':
-      return /\b(?:ac|a\s*\/\s*c|air[ -]?condition(?:er|ing))\b\s*(?:in\s+)?(?:all|every)\s+(?:the\s+)?rooms?\b|\b(?:all|every)\s+(?:the\s+)?rooms?\b[^.!?\n]{0,55}\b(?:ac|a\s*\/\s*c|air[ -]?condition(?:er|ing))\b|\bair[ -]?condition(?:ed|ing)\s+throughout\b/i.test(text);
+      return explicitAppliance('air_conditioner', text) && affirmativeClauses(text).some(clause => /\b(?:ac|a\s*\/\s*c|air[ -]?condition(?:er|ing))\b\s*(?:in\s+)?(?:all|every)\s+(?:the\s+)?rooms?\b|\b(?:all|every)\s+(?:the\s+)?rooms?\b[^.!?\n]{0,55}\b(?:ac|a\s*\/\s*c|air[ -]?condition(?:er|ing))\b|\bair[ -]?condition(?:ed|ing)\s+throughout\b/i.test(clause));
     case 'car_parking':
       return /\b(?:car\s+park(?:ing)?|park(?:ing)?\s+(?:for\s+)?cars?)\b/i.test(text);
     case 'motorbike_parking':
@@ -377,7 +606,7 @@ function sourceSupportsAmenity(id: string, text: string): boolean {
     case 'refrigerator':
       return /\b(?:refrigerator|fridge|freezer)\b|ទូទឹកកក/i.test(text);
     case 'washing_machine':
-      return /\b(?:washing\s+machine|laundry\s+machine|washer)\b|ម៉ាស៊ីនបោកខោអាវ/i.test(text);
+      return explicitAppliance(id, text);
     case 'western_kitchen':
       return /\b(?:western|european)[\s-]+(?:style[\s-]+)?kitchen\b|\bkitchen\s+(?:of\s+)?(?:western|european)[\s-]+style\b/i.test(text);
     default:
@@ -437,9 +666,39 @@ export function sanitizeListingFacts(
   const bathrooms = verifiedCount('bathrooms');
   const verifiedRooms = { ...literalRooms, bedrooms, bathrooms };
   const title = reconcileGeneratedCopy(sanitizeGeneratedRoomClaims(str(p.title_en) ?? '', verifiedRooms), sourceType, sangkat);
-  const description = reconcileGeneratedCopy(sanitizeGeneratedDescription(str(p.description_en) ?? '', verifiedRooms, sourceText), sourceType, sangkat);
+  let description = reconcileGeneratedCopy(sanitizeGeneratedDescription(str(p.description_en) ?? '', verifiedRooms, sourceText), sourceType, sangkat);
   const amenities = strArr(p.discovered_amenities).filter((id) =>
     LISTING_AMENITY_IDS.includes(id) && sourceSupportsAmenity(id, sourceText));
+  const scopedSource = affirmativeClauses(sourceText).join('\n');
+  const landmarks = strArr(p.landmarks).filter(value => !marketReferences.some(entry =>
+    hasLandmarkAlias(entry.canonicalName, value) && hasLandmarkAlias(entry.canonicalName, sourceText)
+      && !hasLandmarkAlias(entry.canonicalName, scopedSource)));
+  const marketingLandmarks = strArr(p.marketing_landmarks);
+  if (p.is_supported_listing === true) {
+    for (const id of ['air_conditioner', 'washing_machine'] as const) {
+      if (!amenities.includes(id) && explicitAppliance(id, sourceText)) amenities.push(id);
+    }
+    const details: string[] = [];
+    description = reconcileMeasurementCopy(description, sourceText);
+    const copyDistances = factualMarketDistances(description, false);
+    for (const [name, distances] of factualMarketDistances(sourceText)) {
+      const measurement = distances.length === 1 ? distances[0] : undefined;
+      if (!measurement || measurement.end !== undefined || !['exact', 'approximate'].includes(measurement.qualifier)
+        || marketingLandmarks.some(value => hasLandmarkAlias(name, value))) continue;
+      const distance = measurement.value >= 1000 ? `${measurement.value / 1000} km` : `${measurement.value} m`;
+      const value = measurement.qualifier === 'approximate' ? `About ${distance}` : distance;
+      if (!landmarks.some(value => hasLandmarkAlias(name, value))) landmarks.push(name);
+      if (!copyDistances.get(name)?.some(copy => sameMeasurement(copy, measurement))) details.push(`${value} from ${name}`);
+    }
+    const sourceAreas = labelledAreas(sourceText);
+    const copyAreas = labelledAreas(description, false);
+    for (const [kind, label] of [['plot', 'Plot area'], ['building', 'Building area']] as const) {
+      const measurement = exactMeasurement(sourceAreas[kind]);
+      if (!measurement) continue;
+      if (!copyAreas[kind].some(copy => sameMeasurement(copy, measurement))) details.push(`${label}: ${measurement.value} m²`);
+    }
+    description = appendSourceDetails(description, details);
+  }
   // Never show generic and specific air conditioning chips together.
   if (amenities.includes('ac_all_rooms')) {
     const genericIndex = amenities.indexOf('air_conditioner');
@@ -460,8 +719,8 @@ export function sanitizeListingFacts(
     city: str(p.city),
     sangkat,
     explicit_location: str(p.explicit_location),
-    landmarks: strArr(p.landmarks),
-    marketing_landmarks: strArr(p.marketing_landmarks),
+    landmarks,
+    marketing_landmarks: marketingLandmarks,
     min_lease_months: num(p.min_lease_months, 1),
     lease_term_text: str(p.lease_term_text),
     deposit_amount: sourceExplicitDepositAmount(sourceText),

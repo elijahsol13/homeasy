@@ -46,6 +46,100 @@ function fixture() {
 }
 
 describe('source-based duplicate protection during default moderation', () => {
+  it.each([1, 2])('ignores an unsupported historical heading on either comparison side (%i)', historicalId => {
+    const { db, add } = fixture();
+    try {
+      const heading = 'Apartment for rent (#034)';
+      add(1, { aiTitle: 'Earlier rental', sourceTitle: heading, status: 'approved' });
+      add(2, { aiTitle: 'New rental', sourceTitle: heading,
+        raw: original.replace('Furnished kitchen', 'Equipped kitchen') });
+      for (const id of [1, 2]) {
+        const raw = id === 1 ? original : original.replace('Furnished kitchen', 'Equipped kitchen');
+        db.prepare('UPDATE source_items SET raw_payload_json=? WHERE id=?').run(JSON.stringify({
+          sourceType: 'KHMER24', sourceId: 'siem-reap', listing: {
+            source_title: heading, raw_text: raw,
+            ...(id === historicalId ? {} : { source_text_origin: 'khmer24_json_ld_product' }),
+          },
+        }), id);
+      }
+      expect(findSourceGroundedDuplicate(db, 2)).toBeNull();
+    } finally { db.close(); }
+  });
+
+  it('does not use a legacy composite heading as original evidence', () => {
+    const { db, add } = fixture();
+    try {
+      const heading = 'Apartment for rent (#034)';
+      add(1, { aiTitle: 'Earlier rental', sourceTitle: heading, status: 'approved' });
+      add(2, { aiTitle: 'New rental', sourceTitle: heading });
+      db.prepare('UPDATE source_items SET raw_payload_json=? WHERE id=1').run(JSON.stringify({
+        legacyProperty: { raw_text: original }, listing: { source_title: heading },
+      }));
+      expect(findSourceGroundedDuplicate(db, 2)).toBeNull();
+    } finally { db.close(); }
+  });
+
+  it('retains verified modern headings and independently retained historical body codes', () => {
+    const { db, add } = fixture();
+    try {
+      const heading = 'Apartment for rent (#034)';
+      const coded = `Property ID: SR-01043KN. ${original}`;
+      add(1, { aiTitle: 'Earlier rental', sourceTitle: heading, raw: coded, status: 'approved' });
+      add(2, { aiTitle: 'New rental', sourceTitle: heading, raw: coded });
+      for (const id of [1, 2]) db.prepare('UPDATE source_items SET raw_payload_json=? WHERE id=?').run(JSON.stringify({
+        sourceType: 'KHMER24', sourceId: 'siem-reap', listing: {
+          source_title: heading, raw_text: coded, source_text_origin: 'khmer24_dom_detail',
+        },
+      }), id);
+      expect(findSourceGroundedDuplicate(db, 2)).toEqual({ listingId: 1, reason: 'MATCHING_ORIGINAL_PROPERTY_CODE' });
+      db.prepare('UPDATE source_items SET raw_payload_json=? WHERE id=1').run(JSON.stringify({
+        legacyProperty: { raw_text: coded },
+      }));
+      expect(findSourceGroundedDuplicate(db, 2)).toEqual({ listingId: 1, reason: 'MATCHING_ORIGINAL_PROPERTY_CODE' });
+    } finally { db.close(); }
+  });
+
+  it('does not hold a verified rental because an approved historical envelope has generated matching text', () => {
+    const { db, add } = fixture();
+    try {
+      add(1, { aiTitle: 'Earlier rental', sourceTitle: 'Apartment for rent', status: 'approved' });
+      add(2, { aiTitle: 'New rental', sourceTitle: 'Apartment for rent' });
+      db.prepare('UPDATE source_items SET raw_payload_json=? WHERE id=1').run(JSON.stringify({
+        sourceType: 'KHMER24', sourceId: 'siem-reap', listing: { source_title: 'Apartment for rent' },
+      }));
+      expect(findSourceGroundedDuplicate(db, 2)).toBeNull();
+      expect(reviewDefaultPending(db)).toEqual({ approved: 1, held: 0 });
+    } finally { db.close(); }
+  });
+
+  it('keeps a historical live envelope with conflicting retained text pending', () => {
+    const { db, add } = fixture();
+    try {
+      add(1, { aiTitle: 'New rental', sourceTitle: 'Apartment for rent' });
+      db.prepare('UPDATE source_items SET raw_payload_json=? WHERE id=1').run(JSON.stringify({
+        sourceType: 'KHMER24', sourceId: 'siem-reap', listing: {
+          source_title: 'Apartment for rent', raw_text: 'An unrelated original advertisement',
+          price: 1000, city: 'Siem Reap', type: 'rent',
+        },
+      }));
+      expect(reviewDefaultPending(db)).toEqual({ approved: 0, held: 1 });
+    } finally { db.close(); }
+  });
+
+  it('uses the retained legacy body rather than a generated composite in property-code comparison', () => {
+    const { db, add } = fixture();
+    try {
+      const coded = `Property ID: SR-01043KN. ${original}`;
+      add(1, { aiTitle: 'Earlier rental', sourceTitle: 'Apartment for rent', raw: coded, status: 'approved' });
+      add(2, { aiTitle: 'New rental', sourceTitle: 'Apartment for rent', raw: coded });
+      db.prepare('UPDATE source_items SET raw_payload_json=? WHERE id=1').run(JSON.stringify({
+        legacyProperty: { raw_text: 'Different property, code SR-01044KN' },
+      }));
+      expect(findSourceGroundedDuplicate(db, 2)).toBeNull();
+      expect(reviewDefaultPending(db)).toEqual({ approved: 1, held: 0 });
+    } finally { db.close(); }
+  });
+
   it('allows different original listings with the same AI-generated title', () => {
     const { db, add } = fixture();
     try {

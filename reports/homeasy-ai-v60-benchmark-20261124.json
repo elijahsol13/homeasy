@@ -1,0 +1,407 @@
+{
+  "date": "2026-11-24",
+  "release": "25714dea1e94e1dca5d973237f2605a8cdd9f3e5",
+  "fixture": "reports/homeasy-ai-extraction-stage4-gold-20261023.json",
+  "fixture_records": 37,
+  "fixture_gold_facts": 71,
+  "offline_hashes_matched": 37,
+  "totals": {
+    "attempts": 34,
+    "typed_valid": 24,
+    "http_503": 8,
+    "http_429": 0,
+    "schema_invalid": 2,
+    "gold_correct": 45,
+    "gold_checked": 45,
+    "distinct_ids_attempted": 17,
+    "distinct_ids_typed_valid": 16
+  },
+  "models": {
+    "gemini-3.5-flash-lite": {
+      "attempts": 18,
+      "typed_valid": 15,
+      "http_503": 2,
+      "http_429": 0,
+      "schema_invalid": 1,
+      "gold_correct": 32,
+      "gold_checked": 32,
+      "median_valid_latency_ms": 1814,
+      "valid_latency_range_ms": [
+        1545,
+        8660
+      ],
+      "distinct_ids_attempted": 17
+    },
+    "gemini-4-hydrogen": {
+      "attempts": 5,
+      "typed_valid": 4,
+      "http_503": 1,
+      "http_429": 0,
+      "schema_invalid": 0,
+      "gold_correct": 6,
+      "gold_checked": 6,
+      "median_valid_latency_ms": 6367.5,
+      "valid_latency_range_ms": [
+        4428,
+        8665
+      ],
+      "distinct_ids_attempted": 5
+    },
+    "gemini-3.1-flash-lite": {
+      "attempts": 3,
+      "typed_valid": 1,
+      "http_503": 1,
+      "http_429": 0,
+      "schema_invalid": 1,
+      "gold_correct": 1,
+      "gold_checked": 1,
+      "median_valid_latency_ms": 25870,
+      "valid_latency_range_ms": [
+        25870,
+        25870
+      ],
+      "distinct_ids_attempted": 3
+    },
+    "gemini-3.6-flash": {
+      "attempts": 5,
+      "typed_valid": 4,
+      "http_503": 1,
+      "http_429": 0,
+      "schema_invalid": 0,
+      "gold_correct": 6,
+      "gold_checked": 6,
+      "median_valid_latency_ms": 69782.5,
+      "valid_latency_range_ms": [
+        15011,
+        74131
+      ],
+      "distinct_ids_attempted": 5
+    },
+    "gemini-3.8-flash": {
+      "attempts": 1,
+      "typed_valid": 0,
+      "http_503": 1,
+      "http_429": 0,
+      "schema_invalid": 0,
+      "gold_correct": 0,
+      "gold_checked": 0,
+      "median_valid_latency_ms": null,
+      "valid_latency_range_ms": null,
+      "distinct_ids_attempted": 1
+    },
+    "gemma-4-26b-a4b-it": {
+      "attempts": 1,
+      "typed_valid": 0,
+      "http_503": 1,
+      "http_429": 0,
+      "schema_invalid": 0,
+      "gold_correct": 0,
+      "gold_checked": 0,
+      "median_valid_latency_ms": null,
+      "valid_latency_range_ms": null,
+      "distinct_ids_attempted": 1
+    },
+    "gemma-4-31b-it": {
+      "attempts": 1,
+      "typed_valid": 0,
+      "http_503": 1,
+      "http_429": 0,
+      "schema_invalid": 0,
+      "gold_correct": 0,
+      "gold_checked": 0,
+      "median_valid_latency_ms": null,
+      "valid_latency_range_ms": null,
+      "distinct_ids_attempted": 1
+    }
+  },
+  "attempts": [
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 20,
+      "source": "Facebook",
+      "status": "http_503"
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 138,
+      "source": "Facebook",
+      "status": "typed_valid",
+      "latencyMs": 1879,
+      "inputTokens": 2732,
+      "outputTokens": 410
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 250,
+      "source": "Facebook",
+      "status": "typed_valid",
+      "latencyMs": 1814,
+      "inputTokens": 2704,
+      "outputTokens": 430
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 412,
+      "source": "Facebook",
+      "status": "typed_valid",
+      "latencyMs": 1725,
+      "inputTokens": 2730,
+      "outputTokens": 447
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 2659,
+      "source": "Khmer24",
+      "status": "typed_valid",
+      "latencyMs": 1671,
+      "inputTokens": 2990,
+      "outputTokens": 250
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 2726,
+      "source": "Khmer24",
+      "status": "typed_valid",
+      "latencyMs": 1698,
+      "inputTokens": 2781,
+      "outputTokens": 347
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 2732,
+      "source": "Khmer24",
+      "status": "typed_valid",
+      "latencyMs": 8660,
+      "inputTokens": 2669,
+      "outputTokens": 402
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 2785,
+      "source": "Khmer24",
+      "status": "typed_valid",
+      "latencyMs": 2597,
+      "inputTokens": 2823,
+      "outputTokens": 374
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 5714,
+      "source": "Khmer24",
+      "status": "typed_valid",
+      "latencyMs": 1545,
+      "inputTokens": 2852,
+      "outputTokens": 414
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 6006,
+      "source": "Khmer24",
+      "status": "typed_valid",
+      "latencyMs": 2567,
+      "inputTokens": 2804,
+      "outputTokens": 413
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 6990,
+      "source": "Khmer24",
+      "status": "typed_valid",
+      "latencyMs": 1634,
+      "inputTokens": 2675,
+      "outputTokens": 387
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 9889,
+      "source": "Khmer24",
+      "status": "http_503"
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 20,
+      "source": "Facebook",
+      "status": "typed_valid",
+      "latencyMs": 1837,
+      "inputTokens": 2526,
+      "outputTokens": 368
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 70,
+      "source": "Khmer24",
+      "status": "schema_invalid",
+      "latencyMs": 2102,
+      "inputTokens": 2770,
+      "outputTokens": 422
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 110,
+      "source": "Facebook",
+      "status": "typed_valid",
+      "latencyMs": 1833,
+      "inputTokens": 2715,
+      "outputTokens": 424
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 2653,
+      "source": "Khmer24",
+      "status": "typed_valid",
+      "latencyMs": 1997,
+      "inputTokens": 2889,
+      "outputTokens": 417
+    },
+    {
+      "model": "gemini-4-hydrogen",
+      "id": 20,
+      "source": "Facebook",
+      "status": "typed_valid",
+      "latencyMs": 5486,
+      "inputTokens": 2613,
+      "outputTokens": 1017
+    },
+    {
+      "model": "gemini-4-hydrogen",
+      "id": 70,
+      "source": "Khmer24",
+      "status": "typed_valid",
+      "latencyMs": 8665,
+      "inputTokens": 2860,
+      "outputTokens": 1075
+    },
+    {
+      "model": "gemini-4-hydrogen",
+      "id": 110,
+      "source": "Facebook",
+      "status": "http_503"
+    },
+    {
+      "model": "gemini-3.1-flash-lite",
+      "id": 20,
+      "source": "Facebook",
+      "status": "http_503"
+    },
+    {
+      "model": "gemini-3.6-flash",
+      "id": 20,
+      "source": "Facebook",
+      "status": "typed_valid",
+      "latencyMs": 74131,
+      "inputTokens": 2526,
+      "outputTokens": 749
+    },
+    {
+      "model": "gemini-3.6-flash",
+      "id": 70,
+      "source": "Khmer24",
+      "status": "typed_valid",
+      "latencyMs": 65723,
+      "inputTokens": 2770,
+      "outputTokens": 254
+    },
+    {
+      "model": "gemini-3.6-flash",
+      "id": 110,
+      "source": "Facebook",
+      "status": "http_503"
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 2067,
+      "source": "Khmer24",
+      "status": "typed_valid",
+      "latencyMs": 1576,
+      "inputTokens": 2803,
+      "outputTokens": 383
+    },
+    {
+      "model": "gemini-3.5-flash-lite",
+      "id": 9,
+      "source": "Facebook",
+      "status": "typed_valid",
+      "latencyMs": 1652,
+      "inputTokens": 2474,
+      "outputTokens": 330
+    },
+    {
+      "model": "gemini-3.1-flash-lite",
+      "id": 2067,
+      "source": "Khmer24",
+      "status": "schema_invalid",
+      "latencyMs": 4262,
+      "inputTokens": 2803,
+      "outputTokens": 1185
+    },
+    {
+      "model": "gemini-3.1-flash-lite",
+      "id": 9,
+      "source": "Facebook",
+      "status": "typed_valid",
+      "latencyMs": 25870,
+      "inputTokens": 2474,
+      "outputTokens": 332
+    },
+    {
+      "model": "gemini-3.8-flash",
+      "id": 2067,
+      "source": "Khmer24",
+      "status": "http_503"
+    },
+    {
+      "model": "gemini-3.6-flash",
+      "id": 2067,
+      "source": "Khmer24",
+      "status": "typed_valid",
+      "latencyMs": 73842,
+      "inputTokens": 2803,
+      "outputTokens": 481
+    },
+    {
+      "model": "gemini-3.6-flash",
+      "id": 9,
+      "source": "Facebook",
+      "status": "typed_valid",
+      "latencyMs": 15011,
+      "inputTokens": 2474,
+      "outputTokens": 924
+    },
+    {
+      "model": "gemini-4-hydrogen",
+      "id": 2067,
+      "source": "Khmer24",
+      "status": "typed_valid",
+      "latencyMs": 7249,
+      "inputTokens": 2893,
+      "outputTokens": 702
+    },
+    {
+      "model": "gemini-4-hydrogen",
+      "id": 9,
+      "source": "Facebook",
+      "status": "typed_valid",
+      "latencyMs": 4428,
+      "inputTokens": 2567,
+      "outputTokens": 758
+    },
+    {
+      "model": "gemma-4-26b-a4b-it",
+      "id": 2067,
+      "source": "Khmer24",
+      "status": "http_503"
+    },
+    {
+      "model": "gemma-4-31b-it",
+      "id": 2067,
+      "source": "Khmer24",
+      "status": "http_503"
+    }
+  ],
+  "limitations": [
+    "Gold accuracy is conditional on typed-valid responses; repeated facts are counted per response. Models received unequal source subsets.",
+    "Prior 14-attempt pilot excluded.",
+    "Groq actual Free plan unconfirmed; no Groq requests.",
+    "20 distinct fixture records not attempted; complete same-input comparison remains pending."
+  ]
+}

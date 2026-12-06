@@ -6,9 +6,8 @@ import { runMigrations } from './database/migrate';
 import { closeDatabase } from './database/db';
 import { env } from './config/env';
 
-const DELIVERY_MODE = env.BOT_DELIVERY_MODE;
-
 export async function runBot(): Promise<void> {
+  const DELIVERY_MODE = env.BOT_DELIVERY_MODE;
   console.log('');
   console.log('🤖 Starting HomEasy Telegram Bot Service');
   console.log(`📍 Environment : ${env.NODE_ENV}`);
@@ -54,19 +53,27 @@ export async function runBot(): Promise<void> {
   }
 
   // 5. Graceful shutdown on SIGINT / SIGTERM
+  let stopping = false;
+  let polling = Promise.resolve();
   const shutdown = async (signal: string) => {
+    if (stopping) return;
+    stopping = true;
     console.log(`\n⚡ Received ${signal} — shutting down bot gracefully...`);
-    bot.stop();
+    const results = await Promise.allSettled([container.weeklySourceReportService.stop(), bot.stop()]);
+    // grammY stop() ends polling but does not await active middleware.
+    results.push(...await Promise.allSettled([polling]));
+    const failed = results.some(result => result.status === 'rejected');
+    if (failed) console.warn('[Bot] Polling or weekly report shutdown failed');
     await container.canonicalAlertsService.stop();
     await container.canonicalReviewAlertsService.stop();
     await container.analyticsRepo.shutdown();
     closeDatabase(container.db);
     console.log('✅ Bot shut down.');
-    process.exit(0);
+    process.exit(failed ? 1 : 0);
   };
 
-  process.once('SIGINT', () => void shutdown('SIGINT'));
-  process.once('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
 
   // 6. Polling mode: explicitly ensure no webhook is registered.
   //    This is the intended behavior for BOT_DELIVERY_MODE=polling and is logged loudly.
@@ -90,15 +97,23 @@ export async function runBot(): Promise<void> {
   }
 
   // 7. Start long-polling
+  if (stopping) return;
   console.log('🤖 Bot listening for Telegram updates in polling mode...');
-  await bot.start({
+  polling = bot.start({
     onStart: (info) => {
+      if (stopping) return;
       if (env.CANONICAL_ALERTS_ENABLED) container.canonicalAlertsService.start();
       if (env.ADMIN_REVIEW_ALERTS_ENABLED) container.canonicalReviewAlertsService.start();
+      if (env.WEEKLY_SOURCE_REPORT_ENABLED) container.weeklySourceReportService.start();
       console.log(`✅ Bot @${info.username} is running`);
       console.log('   Press Ctrl+C to stop.\n');
     },
   });
+  try {
+    await polling;
+  } catch (error) {
+    if (!stopping) throw error;
+  }
 }
 
 if (require.main === module) {

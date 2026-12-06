@@ -14,6 +14,9 @@ export const RawListingSchema = z.object({
   source_price: z.number().positive().optional(),
   source_price_currency: z.enum(['USD', 'KHR']).optional(),
   source_price_origin: z.enum(['khmer24_json_ld_offer', 'khmer24_dom_header']).optional(),
+  /** Address read from the platform, with its actual semantic origin. */
+  source_location: z.string().optional(),
+  source_location_origin: z.enum(['khmer24_json_ld_seller_address']).optional(),
   type: z.string().optional(),
   category: z.enum(['apartment', 'house', 'room', 'hotel']).or(z.string()).nullish(),
   bedrooms: z.union([z.string(), z.number()]).optional(),
@@ -47,6 +50,8 @@ export const RawListingSchema = z.object({
   raw_text: z.string().optional(),
   /** Verbatim page heading, captured before AI translates or rewrites the title. */
   source_title: z.string().optional(),
+  /** Acquisition path declared by the Khmer24 collector for the original heading and body. */
+  source_text_origin: z.enum(['khmer24_json_ld_product', 'khmer24_dom_detail']).optional(),
   /** Stable numeric Facebook post ID from structured platform data. */
   facebook_post_id: z.string().regex(/^\d+$/).optional(),
   /** Structured price from platform metadata (e.g. FB GroupCommerceProductItem). */

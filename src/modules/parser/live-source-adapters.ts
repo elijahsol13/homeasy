@@ -7,6 +7,8 @@ import { sourceRoomCounts } from './source-room-counts';
 import { stableMediaHash } from './media-identity';
 import { extractCoordinatesFromMapsUrl, extractPropertyPinCoordinatesFromMapsUrl, isCoordinateInSanityBounds } from '../../config/locations';
 import { isKnownKhmer24AdministrativePin } from './source-geography';
+import { khmer24SourceSangkat } from './listing-extraction';
+import { khmer24OriginalBody, validKhmer24Acquisition } from './khmer24-source-text';
 import { extractPropertyMapUrlFromText, isGoogleMapsDestinationUrl } from './source-map-location';
 
 function trustworthySourceMap(url: string | undefined, sourceType: SourceType): string | undefined {
@@ -78,12 +80,17 @@ function listingFacts(listing: RawListing, sourceType: SourceType): Record<strin
   // Only the retained original is independent evidence; generated summaries
   // are never used to override it.
   const sourceRooms = sourceRoomCounts([listing.source_title, listing.raw_text].filter(Boolean).join('\n'));
+  const sourceSangkat = sourceType === 'KHMER24'
+    ? khmer24SourceSangkat(listing.source_title, listing.raw_text) : null;
   if (sourceType === 'KHMER24') {
     // AI facts may describe a nearby attraction or the seller's address. Only
     // source-confirmed fields from the Khmer24 detail parser may locate the home.
     delete facts.latitude;
     delete facts.longitude;
     delete facts.maps_url;
+    // Every canonical address fallback must carry the same source evidence.
+    facts.sangkat = sourceSangkat;
+    facts.explicit_location = sourceSangkat;
     const latitude = Number(listing.latitude);
     const longitude = Number(listing.longitude);
     if (listing.latitude != null && listing.longitude != null &&
@@ -131,7 +138,7 @@ function listingFacts(listing: RawListing, sourceType: SourceType): Record<strin
     category: listing.category ?? null, property_type: listing.property_type ?? null,
     bedrooms: sourceRooms.conflictingBedrooms ? null : sourceRooms.bedrooms ?? (hasCanonicalFacts ? validRoomCount(facts.bedrooms) : validRoomCount(listing.bedrooms)),
     bathrooms: sourceRooms.conflictingBathrooms ? null : sourceRooms.bathrooms ?? (hasCanonicalFacts ? validRoomCount(facts.bathrooms) : validRoomCount(listing.bathrooms)),
-    location: listing.location ?? null, city: listing.city ?? null,
+    location: sourceType === 'KHMER24' ? sourceSangkat : listing.location ?? null, city: listing.city ?? null,
   };
 }
 
@@ -143,17 +150,23 @@ export class LiveListingAdapter implements SourceAdapter<LiveListingEnvelope> {
 
   normalize(envelope: LiveListingEnvelope): NormalizedSourceItem<LiveListingEnvelope> {
     const listing = envelope.listing;
+    if (this.sourceType === 'KHMER24' && listing.source_text_origin !== undefined && !validKhmer24Acquisition(listing)) {
+      throw new Error('Acquired Khmer24 text requires a valid origin, original heading and optional string body');
+    }
     const externalId = stableExternalId(this.sourceType, listing);
     // Preserve the source exactly, including whitespace and empty posts. The
     // display/enrichment text may be normalized separately downstream.
-    const rawText = listing.raw_text ?? [listing.title, listing.description].filter(Boolean).join('\n');
-    const photoUrls = [...new Set((listing.photos ?? []).filter((url) => /^https?:\/\//i.test(url)))].sort();
+    const rawText = this.sourceType === 'KHMER24' ? khmer24OriginalBody(listing)
+      : listing.raw_text ?? [listing.title, listing.description].filter(Boolean).join('\n');
+    const photoUrls = [...new Set((listing.photos ?? []).filter((url) => /^https?:\/\//i.test(url)))];
+    if (this.sourceType === 'FACEBOOK_GROUP') photoUrls.sort();
     const sourceUrl = listing.source_url ?? listing.url;
-    const contentHash = crypto.createHash('sha256').update(rawText, 'utf8').digest('hex');
+    const contentHash = crypto.createHash('sha256').update(rawText ?? listing.source_title ?? '', 'utf8').digest('hex');
     const sourceCity = listing.city === 'phnom_penh' ? 'phnom_penh' : 'siem_reap';
-    const extractedFacts = listingFacts(listing, this.sourceType);
+    const extractedFacts = listingFacts(this.sourceType === 'KHMER24' ? { ...listing, raw_text: rawText } : listing, this.sourceType);
     const rawPayload: LiveListingEnvelope & { listingExtraction: Record<string, unknown>; photos: string[]; sourceType: SourceType } = {
-      ...envelope, listing: { ...listing, photos: photoUrls }, listingExtraction: extractedFacts,
+      ...envelope, listing: { ...listing, photos: photoUrls,
+        ...(this.sourceType === 'KHMER24' ? { raw_text: rawText } : {}) }, listingExtraction: extractedFacts,
       photos: photoUrls, sourceType: this.sourceType,
     };
     return {
@@ -163,7 +176,7 @@ export class LiveListingAdapter implements SourceAdapter<LiveListingEnvelope> {
       canonicalUrl: sourceUrl, sourceUrl, groupId: envelope.groupId, groupName: envelope.groupName,
       authorName: undefined, rawText, contentHash,
       // Match ReplayAdapter: Facebook CDN signed URLs/hosts change without a media edit.
-      mediaHash: stableMediaHash(photoUrls) ?? undefined,
+      mediaHash: stableMediaHash(photoUrls, this.sourceType === 'KHMER24') ?? undefined,
       publishedAt: listing.posted_at, processingError: envelope.processingError, classification: envelope.classification ??
         (this.sourceType === 'FACEBOOK_GROUP'
           ? listing.is_real_estate === true ? 'HOUSING_SUPPLY' : listing.is_real_estate === false ? 'IRRELEVANT' : 'UNCLASSIFIED'

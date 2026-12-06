@@ -3,12 +3,13 @@ import { CanonicalListingRepository } from '../../database/repositories/canonica
 import type { CityKey } from '../../config/settings';
 import type { PropertyFilterOptions } from '../../database/repositories/properties.repo';
 import {
-  classifyKhmer24PageLiveness,
+  isKhmer24ChallengePage,
   describeKhmer24FetchFailure,
   formatKhmer24FetchDiagnostic,
   type Khmer24FetchDiagnostic,
 } from './khmer24-http';
 import { Khmer24CamoufoxTransport, type Khmer24PageTransport, type Khmer24TransportPage } from './khmer24-camoufox-transport';
+import { classifyKhmer24DetailLiveness, khmer24DetailAdId } from './khmer24-liveness';
 import { transitionKhmer24Freshness } from './canonical-khmer24-freshness-policy';
 
 export interface CanonicalKhmer24FreshnessPlanItem {
@@ -338,20 +339,36 @@ export class CanonicalKhmer24FreshnessExecutor {
             void _html;
             transportObservation = safeObservation;
           }
-          const liveness = classifyKhmer24PageLiveness(page?.html ?? await fetchHtml(item.sourceUrl));
-          result = liveness === 'alive' ? 'ALIVE' : liveness === 'dead' ? 'REMOVED' : 'UNKNOWN';
-          evidence = transportObservation?.markers.challengeOrBlock
-            ? 'Camoufox challenge/block page'
-            : liveness === 'alive'
-            ? 'valid Khmer24 Product JSON-LD'
-            : liveness === 'dead'
-              ? 'explicit Khmer24 terminal marker'
+          const expectedAdId = khmer24DetailAdId(item.sourceUrl);
+          const html = page?.html ?? await fetchHtml(item.sourceUrl);
+          const challenge = page?.markers.challengeOrBlock || isKhmer24ChallengePage(html, page?.title);
+          const liveness = expectedAdId ? classifyKhmer24DetailLiveness(html, expectedAdId) : 'unknown';
+          if (challenge) {
+            evidence = 'Khmer24 challenge/block page';
+          } else if (!expectedAdId || (page && khmer24DetailAdId(page.finalUrl) !== expectedAdId)) {
+            evidence = 'Khmer24 detail identity mismatch';
+          } else if (page && (page.navigationStatus === 404 || page.navigationStatus === 410)) {
+            if (liveness !== 'alive') {
+              result = 'REMOVED';
+              evidence = `explicit terminal HTTP ${page.navigationStatus}`;
+            } else {
+              evidence = 'terminal HTTP status contradicts live content';
+            }
+          } else if (page && page.navigationStatus !== 200) {
+            evidence = `inconclusive HTTP ${page.navigationStatus ?? 'response missing'}`;
+          } else {
+            result = liveness === 'alive' ? 'ALIVE' : liveness === 'dead' ? 'REMOVED' : 'UNKNOWN';
+            evidence = liveness === 'alive' ? 'matching Khmer24 detail identity'
+              : liveness === 'dead' ? 'explicit Khmer24 terminal marker'
               : 'ambiguous source document';
+          }
         } catch (error) {
           diagnostic = describeKhmer24FetchFailure(error);
           // 404/410 are the only HTTP terminal semantics in this observational
           // rollout. All transport, challenge, and rate-limit outcomes remain UNKNOWN.
-          if (diagnostic.http?.status === 404 || diagnostic.http?.status === 410) {
+          const expectedAdId = khmer24DetailAdId(item.sourceUrl);
+          if (expectedAdId && (diagnostic.http?.status === 404 || diagnostic.http?.status === 410)
+              && khmer24DetailAdId(diagnostic.http.finalUrl) === expectedAdId) {
             result = 'REMOVED';
             evidence = `explicit terminal ${formatKhmer24FetchDiagnostic(diagnostic)}`;
           } else {

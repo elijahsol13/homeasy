@@ -82,6 +82,20 @@ describe('Facebook: batchExtractFbPosts', () => {
     expect(mockedBatch).not.toHaveBeenCalled();
   });
 
+  test('attributes attempts to original post indices across filtering and batch boundaries', async () => {
+    const attempt = { stage: 'SUPPLY_EXTRACTION', callId: 'test-call', attemptIndex: 0 };
+    mockedBatch.mockImplementation(async (inputs, _notes, observe) => {
+      for (const input of inputs) observe(input.id, attempt);
+      return new Map();
+    });
+    const posts = [makePost({ text: 'Selling my Honda motorbike, low mileage, negotiable price' }),
+      ...Array.from({ length: 7 }, () => makePost())];
+    const observe = jest.fn();
+    await batchExtractFbPosts(posts, observe);
+    expect(mockedBatch).toHaveBeenCalledTimes(2);
+    expect(observe.mock.calls).toEqual(Array.from({ length: 7 }, (_, index) => [index + 1, attempt]));
+  });
+
   test('gracefully returns partial results when a batch call fails', async () => {
     mockedBatch
       .mockResolvedValueOnce(new Map([[0, makeLlmResult()]]))

@@ -1,3 +1,5 @@
+import type { AiQuotaStore } from './quota-store';
+
 /**
  * HomEasy — AI provider abstraction for classification & extraction.
  *
@@ -18,6 +20,13 @@ export interface AiRunMetric {
   schemaValid: boolean;
 }
 
+/** An actual provider attempt, grouped by one logical router call. */
+export interface AiAttemptMetric extends AiRunMetric {
+  callId: string;
+  attemptIndex: number;
+  fallbackDepth: number;
+}
+
 export class ProviderError extends Error {
   constructor(
     message: string,
@@ -26,6 +35,11 @@ export class ProviderError extends Error {
   ) {
     super(message);
   }
+}
+
+/** The caller can persist the next eligible attempt without retrying immediately. */
+export class AiUnavailableError extends Error {
+  constructor(message: string, public readonly retryAt: number) { super(message); }
 }
 
 export interface AiProvider {
@@ -63,6 +77,8 @@ export interface AiRoute {
 }
 
 export interface AiRouterConfig {
+  waitForQuota?: boolean;
+  quotaStore?: AiQuotaStore;
   routes?: AiRoute[];
   /** Compatibility for callers that do not yet configure per-model routes. */
   providers?: AiProvider[];
