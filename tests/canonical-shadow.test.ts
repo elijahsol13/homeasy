@@ -201,14 +201,44 @@ describe('Phase 4 shadow ingestion and canonicalization', () => {
     db.prepare(`UPDATE canonical_listing_moderation SET review_status='pending',
       decision_origin='DEFAULT_PENDING',review_reason=NULL WHERE listing_id=?`).run(firstListing);
     const unrelatedBefore = db.prepare('SELECT * FROM canonical_listing_moderation WHERE listing_id=?').get(firstListing);
+    // An unrelated source may await its own lifecycle reconciliation.
+    db.prepare("UPDATE source_items SET classification='IRRELEVANT' WHERE id=?").run(firstItem);
+    const unrelatedOccurrenceBefore = db.prepare('SELECT * FROM canonical_listing_source_occurrences WHERE source_item_id=?').all(firstItem);
+    // A scoped import must leave even stale unrelated listing fields untouched.
+    db.prepare(`UPDATE canonical_listings SET primary_source_occurrence_id=NULL, updated_at='2000-01-01T00:00:00Z' WHERE id=?`).run(firstListing);
+    const unrelatedListingBefore = db.prepare('SELECT * FROM canonical_listings WHERE id=?').get(firstListing);
     const freshItem = makeItem('scoped-fresh-villa', 'Villa for rent', 900, 3);
 
     const result = service.reconcileSourceItemsScoped([freshItem]);
     expect(result.mutationReport.unexpectedGlobalWrites).toBe(0);
     expect(db.prepare('SELECT * FROM canonical_listing_moderation WHERE listing_id=?').get(firstListing))
       .toEqual(unrelatedBefore);
+    expect(db.prepare('SELECT * FROM canonical_listings WHERE id=?').get(firstListing)).toEqual(unrelatedListingBefore);
+    expect(db.prepare('SELECT * FROM canonical_listing_source_occurrences WHERE source_item_id=?').all(firstItem))
+      .toEqual(unrelatedOccurrenceBefore);
     expect(db.prepare('SELECT listing_id FROM canonical_listing_source_occurrences WHERE source_item_id=? AND is_current=1')
       .get(freshItem)).toBeTruthy();
+  });
+
+  it('includes bound items in the scope of a mixed reconciliation batch', () => {
+    const repo = new SourceIngestionRepository(db);
+    const source = repo.upsertSource({ sourceType: 'KHMER24', externalSourceId: 'mixed-scope', name: 'K24' });
+    const makeItem = (id: string, price: number) => repo.upsertSourceItemDetailed(source, {
+      sourceType: 'KHMER24', externalId: id, sourceUrl: `https://www.khmer24.com/en/${id}`,
+      rawText: `House for rent in Siem Reap. Rent $${price}/month.`,
+      contentHash: id, classification: 'HOUSING_SUPPLY',
+      rawPayload: { listing: { price, currency: 'USD', city: 'siem_reap', type: 'rent' },
+        listingExtraction: { title_en: id, price, currency: 'USD', city: 'siem_reap',
+          category: 'house', property_type: 'House', bedrooms: 2, offer_type: 'rent' } },
+    }).id;
+    const bound = makeItem('mixed-bound', 350);
+    const service = new CanonicalShadowService(db);
+    service.run({ dryRun: false });
+    const fresh = makeItem('mixed-new', 950);
+    const result = service.reconcileSourceItemsScoped([bound, fresh]);
+    expect(result.mutationReport.unexpectedGlobalWrites).toBe(0);
+    expect(db.prepare('SELECT COUNT(*) n FROM canonical_listing_source_occurrences WHERE source_item_id IN (?,?) AND is_current=1')
+      .get(bound, fresh)).toEqual({ n: 2 });
   });
 
   it.each([

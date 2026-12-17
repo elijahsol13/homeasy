@@ -588,10 +588,14 @@ export class CanonicalShadowService {
     try {
       this.persist(scopedCandidates, decisions, canonicalData, { sourceItemIds: scopedIds, decisionSourceItemIds: decisionIds });
       const diagnostic = this.verifyScopedMutationSnapshot(baseline, {
-        sourceItemIds: scopedIds, decisionItemIds: decisionIds,
+        // Bound items were reconciled earlier in this same transaction.
+        sourceItemIds: new Set([...scopedIds, ...report.sourceItemIds]), decisionItemIds: decisionIds,
         propertyKeys: new Set(canonicalData.properties.map((group) => group.key)),
         listingKeys: new Set(canonicalData.listings.map((group) => group.key)),
-        mediaUrls: new Set(scopedCandidates.flatMap((candidate) => candidate.photoAssets.map((photo) => normalizedUrl(photo.sourceUrl)).filter((url): url is string => Boolean(url)))),
+        mediaUrls: new Set([...scopedCandidates, ...report.sourceItemIds.flatMap((id) => {
+          const candidate = candidateByItem.get(id);
+          return candidate ? [candidate] : [];
+        })].flatMap((candidate) => candidate.photoAssets.map((photo) => normalizedUrl(photo.sourceUrl)).filter((url): url is string => Boolean(url)))),
         decisionPairs: new Set(decisions.map((entry) => {
           const low = Math.min(entry.a.representativeSourceItemId, entry.b.representativeSourceItemId);
           const high = Math.max(entry.a.representativeSourceItemId, entry.b.representativeSourceItemId);
@@ -1311,13 +1315,22 @@ export class CanonicalShadowService {
           propertyFirst.get(propertyIdValue)===sourceItemId?1:0);
       const occurrence=this.db.prepare('SELECT id FROM canonical_listing_source_occurrences WHERE source_item_id=? AND source_entity_key=? AND is_current=1').get(sourceItemId,this.algorithmVersion) as {id:number};sourceOccurrenceIds.set(sourceItemId,occurrence.id);
       }
-      const staleOccurrences=this.db.prepare('SELECT source_item_id FROM canonical_listing_source_occurrences WHERE source_entity_key=? AND is_current=1 AND source_item_id NOT IN (SELECT id FROM source_items WHERE classification=\'HOUSING_SUPPLY\')').all(this.algorithmVersion) as Array<{source_item_id:number}>;
+      const staleScope = scope
+        ? ` AND source_item_id IN (${[...scope.sourceItemIds].map(() => '?').join(',') || 'NULL'})`
+        : '';
+      const staleOccurrences=this.db.prepare(`SELECT source_item_id FROM canonical_listing_source_occurrences WHERE source_entity_key=? AND is_current=1 AND source_item_id NOT IN (SELECT id FROM source_items WHERE classification='HOUSING_SUPPLY')${staleScope}`)
+        .all(this.algorithmVersion, ...(scope ? [...scope.sourceItemIds] : [])) as Array<{source_item_id:number}>;
       const sourceRepo=new SourceIngestionRepository(this.db);
       for(const row of staleOccurrences)sourceRepo.closeCurrentCanonicalBindings(row.source_item_id,this.algorithmVersion,new Date().toISOString());
       // Reopen only if the same source was genuinely seen again after its
       // historical binding ended. Global rebuilds of stale data stay inactive;
       // archived listings are never reopened and explicit rented/removed
       // availability is retained independently of lifecycle status.
+      const scopedListingIds = [...new Set(listingIdByCandidate.values())];
+      const listingScope = scope
+        ? ` AND id IN (${scopedListingIds.map(() => '?').join(',') || 'NULL'})`
+        : '';
+      const listingScopeArgs = scope ? scopedListingIds : [];
       this.db.prepare(`UPDATE canonical_listings SET status='active',updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
         WHERE algorithm_version=? AND status='inactive' AND EXISTS (
           SELECT 1 FROM canonical_listing_source_occurrences current_o
@@ -1329,14 +1342,14 @@ export class CanonicalShadowService {
                 AND historical_o.is_current=0 AND historical_o.ended_at IS NOT NULL
                 AND julianday(s.last_seen_at)>julianday(historical_o.ended_at)
             )
-        )`).run(this.algorithmVersion,this.algorithmVersion);
+        )${listingScope}`).run(this.algorithmVersion,this.algorithmVersion,...listingScopeArgs);
       const updatePrimary=this.db.prepare(`UPDATE canonical_listings SET primary_source_occurrence_id=(
         SELECT o.id FROM canonical_listing_source_occurrences o
         JOIN source_items s ON s.id=o.source_item_id
         WHERE o.listing_id=canonical_listings.id AND o.source_entity_key=? AND o.is_current=1
         ORDER BY COALESCE(julianday(o.posted_at),julianday(s.published_at)) IS NULL,
           COALESCE(julianday(o.posted_at),julianday(s.published_at)),julianday(o.first_seen_at),o.id LIMIT 1
-      ) WHERE algorithm_version=?`);updatePrimary.run(this.algorithmVersion,this.algorithmVersion);
+      ) WHERE algorithm_version=?${listingScope}`);updatePrimary.run(this.algorithmVersion,this.algorithmVersion,...listingScopeArgs);
       const upsertMedia=this.db.prepare(`INSERT INTO media_assets(source_item_id,source_occurrence_id,listing_id,property_id,source_url,normalized_url,perceptual_hash,hash_algorithm,hash_version,download_status,first_seen_at,last_seen_at)
         VALUES(?,?,?,?,?,?,?,'dhash',1,?,?,?) ON CONFLICT(normalized_url) WHERE normalized_url IS NOT NULL DO UPDATE SET
         perceptual_hash=COALESCE(media_assets.perceptual_hash,excluded.perceptual_hash),hash_algorithm='dhash',hash_version=1,
