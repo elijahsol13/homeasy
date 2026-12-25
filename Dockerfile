@@ -7,6 +7,8 @@ RUN npm ci
 
 COPY src/ ./src/
 COPY scripts/brightdata*.ts ./scripts/
+COPY scripts/product-analytics-report.ts ./scripts/
+COPY scripts/tracking-mint.ts ./scripts/
 RUN npm run build
 RUN npx tsc -p tsconfig.brightdata.json
 

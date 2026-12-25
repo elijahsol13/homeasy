@@ -44,7 +44,35 @@ export class AnalyticsRepository {
     eventType: string;
     metadata?: Record<string, unknown>;
   }): void {
-    const metaStr = event.metadata ? JSON.stringify(event.metadata) : '{}';
+    const metadata = { ...event.metadata };
+    if (event.telegramId && ['listing_view', 'interest_created', 'contact_granted', 'telegram_contact_dispatched'].includes(event.eventType)) {
+      try {
+        const start = this.db.prepare(`
+          SELECT metadata FROM usage_events
+          WHERE telegram_id = ? AND event_type = 'bot_command'
+            AND (json_extract(metadata, '$.command') = '/start'
+              OR json_extract(metadata, '$.command') LIKE '/start@%')
+            AND datetime(created_at) >= datetime('now', '-7 days')
+          ORDER BY id DESC LIMIT 1
+        `).get(event.telegramId) as unknown as { metadata: string } | undefined;
+        const attribution = start ? JSON.parse(start.metadata) as Record<string, unknown> : {};
+        const safe = (value: unknown): value is string => typeof value === 'string' && /^[a-z0-9_-]{1,40}$/i.test(value);
+        metadata.bot_start_source = safe(attribution.source) ? attribution.source : 'unknown';
+        if (safe(attribution.campaign)) metadata.bot_start_campaign = attribution.campaign;
+        const open = this.db.prepare(`
+          SELECT metadata FROM usage_events WHERE telegram_id = ? AND event_type = 'miniapp_opened'
+            AND json_extract(metadata, '$.authenticated_attribution') = 1
+            AND datetime(created_at) >= datetime('now', '-7 days')
+          ORDER BY id DESC LIMIT 1
+        `).get(event.telegramId) as unknown as { metadata: string } | undefined;
+        const miniapp = open ? JSON.parse(open.metadata) as Record<string, unknown> : {};
+        if (safe(miniapp.source)) metadata.miniapp_start_source = miniapp.source;
+        if (safe(miniapp.campaign)) metadata.miniapp_start_campaign = miniapp.campaign;
+      } catch {
+        metadata.bot_start_source = 'unknown';
+      }
+    }
+    const metaStr = JSON.stringify(metadata);
 
     try {
       this.db.prepare(`
@@ -66,7 +94,7 @@ export class AnalyticsRepository {
           distinctId: String(event.telegramId),
           event: event.eventType,
           properties: {
-            ...event.metadata,
+            ...metadata,
             userId: event.userId,
           },
         });

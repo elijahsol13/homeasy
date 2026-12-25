@@ -35,10 +35,20 @@ export function createBot(container: AppContainer): Bot<MyContext> {
       if (fromId) {
         if (ctx.message?.text?.startsWith('/')) {
           const command = ctx.message.text.split(' ')[0]!.toLowerCase();
+          const metadata: Record<string, string> = { command };
+          if (/^\/start(?:@[a-z0-9_]+)?$/i.test(command)) {
+            const slug = ctx.message.text.trim().split(/\s+/)[1];
+            const link = slug && /^[a-z0-9]{8}$/i.test(slug)
+              ? container.trackedLinksRepo.findBySlug(slug) : undefined;
+            const safe = (value: string | null | undefined): value is string =>
+              typeof value === 'string' && /^[a-z0-9_-]{1,40}$/i.test(value);
+            metadata.source = safe(link?.source) ? link.source : 'unknown';
+            if (safe(link?.campaign)) metadata.campaign = link.campaign;
+          }
           container.analyticsRepo.trackEvent({
             telegramId: fromId,
             eventType: 'bot_command',
-            metadata: { command },
+            metadata,
           });
         } else if (ctx.callbackQuery?.data) {
           const action = ctx.callbackQuery.data.split(':')[0] || 'action';

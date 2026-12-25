@@ -1,4 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import sharp from 'sharp';
 import { createContainer } from '../src/container';
 import { runMigrations } from '../src/database/migrate';
 import type { SourceAdapter, SourceRunContext, NormalizedSourceItem } from '../src/modules/parser/ingestion-contracts';
@@ -9,6 +13,7 @@ import { CanonicalShadowService } from '../src/modules/parser/canonical-dedupe';
 import { sanitizeListingFacts } from '../src/modules/parser/listing-extraction';
 import { toLegacyListingExtraction } from '../src/modules/parser/canonical-listing-adapter';
 import { collectWeeklySources } from '../src/services/weekly-source-report.service';
+import { runBrightDataMediaCycle } from '../src/modules/media/brightdata-hosted-media';
 
 interface FixturePost { id: string; text: string; }
 
@@ -656,6 +661,15 @@ describe('IngestionService.ingestBatch', () => {
     failOnce.mockRestore();
   });
 
+  it('retains failed-item reasons when an atomic batch rolls back', async () => {
+    const adapter = new FixtureAdapter({ id: 'atomic-error', text: 'Apartment for rent' });
+    jest.spyOn(adapter, 'normalize').mockImplementation(() => { throw new Error('fixture failure reason'); });
+    await expect(ingestion.ingestBatch(adapter, {
+      ...context('BRIGHTDATA'), runType: 'DISCOVERY', atomicDbStage: true,
+    })).rejects.toMatchObject({ name: 'AtomicIngestionError', errors: [{ message: 'fixture failure reason' }] });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM source_items').get()).toEqual({ n: 0 });
+  });
+
   it('does not roll back an unrelated same-connection write when atomic ingestion fails', async () => {
     db.exec('CREATE TABLE unrelated_write (id INTEGER PRIMARY KEY)');
     const adapter = new FixtureAdapter({ id: 'atomic-isolation', text: '2BR apartment Wat Bo for rent $400' });
@@ -982,6 +996,33 @@ describe('IngestionService.ingestBatch', () => {
       WHERE mo.source_item_id=(SELECT id FROM source_items WHERE external_id='777')`).all()).toEqual([{normalized_url:'https://img.example/new.jpg'}]);
     expect(db.prepare('SELECT COUNT(*) n FROM canonical_properties').get()).toEqual({n:1});
     expect(db.prepare('SELECT COUNT(*) n FROM canonical_listings').get()).toEqual({n:1});
+  });
+
+  it('queues repeat Bright Data observations and retries when signed photo URLs change', async () => {
+    const root = mkdtempSync(path.join(tmpdir(),'homeasy-media-ingestion-'));
+    const state = new DatabaseSync(':memory:');
+    const firstUrl = 'https://scontent.fbcdn.net/a.jpg?sig=old';
+    const secondUrl = 'https://scontent.fbcdn.net/a.jpg?sig=new';
+    const post: ClassifiedReplayPost = {id:'70001',groupId:'123',groupUrl:'https://facebook.com/groups/123',groupName:'Siem Reap',postUrl:'https://facebook.com/groups/123/posts/70001',content:'Apartment for rent in Siem Reap $400 per month',classification:'HOUSING_SUPPLY',photos:[firstUrl],listingExtraction:{title_en:'Apartment in Siem Reap',price:400,currency:'USD',offer_type:'rent',sangkat:'Wat Bo'}};
+    class FixtureReplay extends ReplayAdapter { async *fetchNewItems(): AsyncIterable<ClassifiedReplayPost> { yield post; } }
+    const at = Date.now();
+    try {
+      await ingestion.ingestBatch(new FixtureReplay('unused'),{...context('BRIGHTDATA'),observedAt:new Date(at-1000).toISOString()});
+      post.hostedMediaCandidates = [{sourceUrl:firstUrl,anchorId:'12'}];
+      await ingestion.ingestBatch(new FixtureReplay('unused'),{...context('BRIGHTDATA'),observedAt:new Date(at).toISOString()});
+      const saved = db.prepare('SELECT raw_payload_json FROM source_items WHERE external_id=?').get('70001') as {raw_payload_json:string};
+      expect(JSON.parse(saved.raw_payload_json).hostedMediaCandidates).toEqual(post.hostedMediaCandidates);
+      for (let i=0;i<5;i++) await runBrightDataMediaCycle(db,state,root,at+i*3600000,async()=>{throw new Error('expired');});
+      expect(state.prepare('SELECT status FROM media_attempts').get()).toMatchObject({status:'exhausted'});
+      post.photos = [secondUrl];
+      post.hostedMediaCandidates = [{sourceUrl:secondUrl,anchorId:'12'}];
+      await ingestion.ingestBatch(new FixtureReplay('unused'),{...context('BRIGHTDATA'),observedAt:new Date(at+1000).toISOString()});
+      const jpeg = await sharp({create:{width:4,height:4,channels:3,background:'#123456'}}).jpeg().toBuffer();
+      await runBrightDataMediaCycle(db,state,root,at+6*3600000,async()=>jpeg);
+      expect(db.prepare('SELECT count(*) AS n FROM hosted_media_galleries WHERE is_active=1').get()).toMatchObject({n:1});
+      const link = db.prepare('SELECT listing_id FROM canonical_listing_source_occurrences WHERE is_current=1').get() as {listing_id:number};
+      expect(createContainer({db}).canonicalListingRepo.getPropertyById(link.listing_id,true)?.photos[0]).toContain('/api/v1/media/');
+    } finally { state.close(); rmSync(root,{recursive:true,force:true}); }
   });
 
   it('renews a signed Facebook photo URL while retaining missing gallery photos and extraction', async () => {

@@ -75,6 +75,21 @@ export function mergeKnownFacebookPhotoUrls(previous: unknown, observed: unknown
   };
   const payload = { ...oldPayload };
   if (Array.isArray(payload.photos)) payload.photos = payload.photos.map(replaceUrl);
+  if (acceptRenewals && Array.isArray(newPayload.hostedMediaCandidates) && newPayload.hostedMediaCandidates.length > 0 && newPayload.hostedMediaCandidates.length <= 50) {
+    const allowed = new Set(newUrls);
+    const candidates = newPayload.hostedMediaCandidates;
+    const valid = candidates.every((entry: unknown) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+      const photo = entry as Record<string, unknown>;
+      if (typeof photo.sourceUrl !== 'string' || typeof photo.anchorId !== 'string' || !/^\d+$/.test(photo.anchorId) || !allowed.has(photo.sourceUrl)) return false;
+      try { const u = new URL(photo.sourceUrl); return u.protocol === 'https:' && !u.username && !u.password && !u.port && (u.hostname === 'fbcdn.net' || u.hostname.endsWith('.fbcdn.net')); }
+      catch { return false; }
+    });
+    if (valid && JSON.stringify(payload.hostedMediaCandidates) !== JSON.stringify(candidates)) {
+      payload.hostedMediaCandidates = candidates;
+      refreshed = true;
+    }
+  }
   if (Array.isArray(payload.photoAssets)) payload.photoAssets = payload.photoAssets.map((asset: unknown) => {
     if (!asset || typeof asset !== 'object' || Array.isArray(asset)) return asset;
     const photo = asset as Record<string, unknown>;

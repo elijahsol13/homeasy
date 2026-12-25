@@ -1129,6 +1129,27 @@ describe('Telegram Mini App (TMA) Backend API', () => {
   });
 
   describe('GET /api/v1/me', () => {
+    it('does not grant admin capabilities to a database admin outside the configured owner list', async () => {
+      const id = 817263544;
+      container.usersRepo.upsertUser(id, 'legacy_admin');
+      container.usersRepo.promoteToAdmin(id);
+      container.propertiesRepo.insertProperty({
+        hash: 'legacy-admin-pending-private', title: 'Private pending access check', description: 'Fixture',
+        price: 100, currency: 'USD', type: 'rent', category: 'apartment', bedrooms: 1, bathrooms: 1,
+        deposit: 100, min_lease: 1, has_pool: null, location: 'Wat Bo', city: 'siem_reap', maps_url: null,
+        source_url: 'https://example.org/admin-check', original_url: 'https://example.org/admin-check',
+        photos: [], direct_contact: {}, is_active: 0, review_status: 'pending',
+      });
+      expect(env.ADMIN_IDS).not.toContain(id);
+      const headers = { 'x-dev-telegram-id': String(id) };
+      const me = await app.inject({ method: 'GET', url: '/api/v1/me', headers });
+      expect(me.json().isAdmin).toBe(false);
+      expect(me.json().role).toBe('user');
+      const links = await app.inject({ method: 'POST', url: '/api/v1/links', headers, payload: { kind: 'miniapp' } });
+      expect(links.statusCode).toBe(403);
+      const properties = await app.inject({ method: 'GET', url: '/api/v1/properties?review_status=pending', headers });
+      expect(properties.json().items.some((item: { title: string }) => item.title === 'Private pending access check')).toBe(false);
+    });
     it('reports isAdmin=false for anonymous requests', async () => {
       const res = await app.inject({ method: 'GET', url: '/api/v1/me' });
       expect(res.statusCode).toBe(200);

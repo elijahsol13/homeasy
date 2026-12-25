@@ -38,8 +38,8 @@ export const meRoutes: FastifyPluginAsync<{ container: AppContainer }> = async (
             username: tgUser.username,
           }
         : null,
-      role: role ?? null,
-      isAdmin: isAdmin || role === 'admin',
+      role: role === 'admin' && !isAdmin ? 'user' : role ?? null,
+      isAdmin,
     };
   });
 };

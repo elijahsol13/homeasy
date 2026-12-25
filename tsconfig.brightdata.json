@@ -6,7 +6,9 @@
   },
   "include": [
     "scripts/brightdata-batch-test.ts",
-    "scripts/brightdata-classify.ts"
+    "scripts/brightdata-classify.ts",
+    "scripts/product-analytics-report.ts",
+    "scripts/tracking-mint.ts"
   ],
   "exclude": ["node_modules", "dist", "dist-tools"]
 }

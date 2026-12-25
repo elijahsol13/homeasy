@@ -123,6 +123,23 @@ describe('offline classification worker recovery', () => {
     finally { db.close(); }
   };
 
+  test('failure notification includes private-evidence categories without exposing raw messages', async () => {
+    const { executeJob } = await import('../src/brightdata-worker');
+    const { job } = collectedJob();
+    store.recoverInterrupted();
+    const retry = store.claimNext(retryTime())!;
+    const run = jest.fn(async (_script: string, _args: string[], vars: Record<string, string>) => {
+      fs.writeFileSync(path.join(dir, `${vars.BRIGHTDATA_RUN_ID}_ingestion_errors.json`), JSON.stringify({
+        runId: vars.BRIGHTDATA_RUN_ID,
+        errors: [{ externalId: 'private-id', message: 'UNIQUE constraint failed: private-content' }],
+      }));
+      throw new Error('classifier exited');
+    });
+    await executeJob(retry, store, { directory: dir, run, notify });
+    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ id: job.id }), expect.stringContaining('ограничения базы 1'));
+    expect(JSON.stringify(notify.mock.calls)).not.toContain('private-content');
+  });
+
   test('runs classification alone after restart, preserves acquisition and quota, and completes', async () => {
     const { executeJob, buildCollectionArgs } = await import('../src/brightdata-worker');
     const { resolveBrightDataAcquisition } = await import('../src/services/brightdata-acquisition');

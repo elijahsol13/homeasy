@@ -123,11 +123,7 @@ export const propertiesRoutes: FastifyPluginAsync<{ container: AppContainer }> =
     { preHandler: optionalTelegramAuth },
     async (request, reply) => {
       const query = request.query as Record<string, string | undefined>;
-      const isAdmin = (
-        isAdminTelegramUser(request.telegramUser?.id) ||
-        (request.telegramUser
-          ? container.usersRepo.findByTelegramId(request.telegramUser.id)?.role === 'admin'
-          : false));
+      const isAdmin = isAdminTelegramUser(request.telegramUser?.id);
       const filterOptions = parseListingFilterOptions(query, isAdmin);
       const city: CityKey = filterOptions.city ?? 'siem_reap';
       const canary = isCanonicalReadCanary(request.telegramUser?.id);
@@ -233,11 +229,7 @@ export const propertiesRoutes: FastifyPluginAsync<{ container: AppContainer }> =
    */
   fastify.get('/api/v1/properties/map', { preHandler: optionalTelegramAuth }, async (request, reply) => {
     const query = request.query as Record<string, string | undefined>;
-    const isAdmin = (
-      isAdminTelegramUser(request.telegramUser?.id) ||
-      (request.telegramUser
-        ? container.usersRepo.findByTelegramId(request.telegramUser.id)?.role === 'admin'
-        : false));
+    const isAdmin = isAdminTelegramUser(request.telegramUser?.id);
     const filterOptions = parseListingFilterOptions(query, isAdmin);
     const city: CityKey = filterOptions.city ?? 'siem_reap';
     const category = filterOptions.category;
@@ -386,11 +378,7 @@ export const propertiesRoutes: FastifyPluginAsync<{ container: AppContainer }> =
     { preHandler: optionalTelegramAuth },
     async (request, reply) => {
       const { id } = request.params as { id: string };
-      const isAdminUser =
-        isAdminTelegramUser(request.telegramUser?.id) ||
-        (request.telegramUser
-          ? container.usersRepo.findByTelegramId(request.telegramUser.id)?.role === 'admin'
-          : false);
+      const isAdminUser = isAdminTelegramUser(request.telegramUser?.id);
       const readPath = listingReadPathForUser(request.telegramUser?.id);
       const canary = isCanonicalReadCanary(request.telegramUser?.id);
       const includeModerated = isAdminUser;
@@ -461,11 +449,7 @@ export const propertiesRoutes: FastifyPluginAsync<{ container: AppContainer }> =
     '/api/v1/properties/:id/review',
     { preHandler: requireTelegramAuth },
     async (request, reply) => {
-      const isAdminUser =
-        isAdminTelegramUser(request.telegramUser?.id) ||
-        (request.telegramUser
-          ? container.usersRepo.findByTelegramId(request.telegramUser.id)?.role === 'admin'
-          : false);
+      const isAdminUser = isAdminTelegramUser(request.telegramUser?.id);
 
       if (!isAdminUser) {
         return reply.status(403).send({

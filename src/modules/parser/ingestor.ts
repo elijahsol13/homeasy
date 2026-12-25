@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { AtomicIngestionError } from './ingestion-failure';
 import { BulkImportSchema, RawListingSchema } from './schemas';
 import type { BulkIngestResult, CleanProperty, IngestResult } from './schemas';
 import { cleanPhotoUrls, extractDirectContacts, normalizeText } from './normalizer';
@@ -983,7 +984,7 @@ export class IngestionService {
         result.mutationReport.diagnostics = canonical.mutationReport.diagnostics;
       }
       if (context.atomicDbStage && result.errors.length > 0) {
-        throw new Error(`Atomic discovery DB stage rejected ${result.errors.length} failed item(s)`);
+        throw new AtomicIngestionError(result.errors);
       }
       result.newSources = newSourceKeys.size;
       if (runId !== undefined) {

@@ -111,6 +111,20 @@ describe('privacy-safe PostHog analytics', () => {
     expect(client.capture.mock.calls.filter(([name]) => name === 'app_opened')).toHaveLength(1);
   });
 
+  it('preserves campaign attribution across navigation before consent without sending an early event', async () => {
+    history.replaceState({}, '', '/?utm_source=facebook&utm_medium=social&utm_campaign=group_dec20');
+    const analytics = await import('./analytics');
+    const { navigateToPublicTab } = await import('./web-navigation');
+    navigateToPublicTab('map');
+    analytics.capturePageView();
+    expect(client.capture).not.toHaveBeenCalled();
+    analytics.setAnalyticsConsent('accepted');
+    await initialized();
+    expect(client.capture).toHaveBeenCalledWith('app_opened', expect.objectContaining({
+      utm_source: 'facebook', utm_medium: 'social', utm_campaign: 'group_dec20', surface: 'web',
+    }));
+  });
+
   it('retains existing contact properties and removes unknown, PII, or caller-forged fields', async () => {
     const analytics = await import('./analytics');
     analytics.setAnalyticsConsent('accepted');

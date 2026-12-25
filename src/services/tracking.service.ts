@@ -20,6 +20,7 @@ export interface CreateLinkResult {
   link: TrackedLink;
   publicUrl: string;
   telegramDeepLink: string;
+  botDeepLink: string | null;
 }
 
 export class TrackingLinkService {
@@ -37,6 +38,7 @@ export class TrackingLinkService {
       link,
       publicUrl: this.buildTrackingUrl(link.slug),
       telegramDeepLink: this.buildTelegramDeepLink(link.slug),
+      botDeepLink: this.buildBotDeepLink(link.slug),
     };
   }
 
@@ -57,6 +59,14 @@ export class TrackingLinkService {
   buildTrackingUrl(slug: string): string {
     const base = (env.TRACKING_PUBLIC_URL ?? env.API_PUBLIC_URL)?.replace(/\/$/, '') ?? '';
     return base ? `${base}/r/${slug}` : `/r/${slug}`;
+  }
+
+  buildBotDeepLink(slug: string): string | null {
+    const configured = env.TELEGRAM_BOT_USERNAME?.replace(/^@/, '');
+    const fromMiniApp = /^https:\/\/t\.me\/([a-z0-9_]+)(?:\/|$)/i.exec(env.TELEGRAM_MINIAPP_URL ?? '')?.[1];
+    const username = configured || fromMiniApp;
+    return username && /^[a-z0-9_]{1,64}$/i.test(username)
+      ? `https://t.me/${username}?start=${encodeURIComponent(slug)}` : null;
   }
 
   buildTelegramDeepLink(slug: string): string {

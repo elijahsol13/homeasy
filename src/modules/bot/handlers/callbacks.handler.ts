@@ -15,6 +15,7 @@ import {
 import { mainMenuKeyboard } from '../keyboards/main.keyboard';
 import { env } from '../../../config/env';
 import { listingReadPathForUser } from '../../api/listing-read-path';
+import { isPrivateBotAdmin } from '../admin-access';
 
 const PUBLIC_REF_PATTERN = /^lst_[a-f0-9]{32}$/;
 
@@ -65,7 +66,7 @@ async function route(ctx: MyContext, data: string): Promise<boolean> {
   if (data === 'cb:menu:main') {
     const from = ctx.from;
     const user = from ? ctx.container.usersRepo.upsertUser(from.id, from.username ?? null) : null;
-    const isAdmin = from ? (env.ADMIN_IDS.includes(from.id) || user?.role === 'admin') : false;
+    const isAdmin = isPrivateBotAdmin(from?.id, ctx.chat);
     await ctx.editMessageText('📋 <b>Main Menu</b>', {
       parse_mode: 'HTML',
       reply_markup: mainMenuKeyboard({ alertsPaused: user?.alerts_paused === 1, isAdmin }),
@@ -76,8 +77,7 @@ async function route(ctx: MyContext, data: string): Promise<boolean> {
 
   if (data === 'cb:alerts:pause') {
     const from = ctx.from;
-    const user = from ? ctx.container.usersRepo.findByTelegramId(from.id) : null;
-    const isAdmin = from ? (env.ADMIN_IDS.includes(from.id) || user?.role === 'admin') : false;
+    const isAdmin = isPrivateBotAdmin(from?.id, ctx.chat);
     if (from) ctx.container.usersRepo.setAlertsPaused(from.id, true);
     await ctx.editMessageText('📋 <b>Main Menu</b>\n\n⏸ <i>Alerts are paused. You will not receive notifications.</i>', {
       parse_mode: 'HTML',
@@ -89,8 +89,7 @@ async function route(ctx: MyContext, data: string): Promise<boolean> {
 
   if (data === 'cb:alerts:resume') {
     const from = ctx.from;
-    const user = from ? ctx.container.usersRepo.findByTelegramId(from.id) : null;
-    const isAdmin = from ? (env.ADMIN_IDS.includes(from.id) || user?.role === 'admin') : false;
+    const isAdmin = isPrivateBotAdmin(from?.id, ctx.chat);
     if (from) ctx.container.usersRepo.setAlertsPaused(from.id, false);
     await ctx.editMessageText('📋 <b>Main Menu</b>\n\n▶️ <i>Alerts are active! You will receive notifications for new matches.</i>', {
       parse_mode: 'HTML',

@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import { createContainer } from './container';
 import { createBot } from './modules/bot/bot';
-import { USER_COMMANDS } from './modules/bot/commands';
+import { registerBotCommands } from './modules/bot/commands';
 import { runMigrations } from './database/migrate';
 import { closeDatabase } from './database/db';
 import { env } from './config/env';
@@ -35,7 +35,7 @@ export async function runBot(): Promise<void> {
   container.notifierService.setApi(bot.api);
   container.alertService.setApi(bot.api);
 
-  await bot.api.setMyCommands([...USER_COMMANDS]);
+  await registerBotCommands(bot.api, env.ADMIN_IDS);
 
   if (env.WEBAPP_URL && env.WEBAPP_URL.startsWith('https://')) {
     try {

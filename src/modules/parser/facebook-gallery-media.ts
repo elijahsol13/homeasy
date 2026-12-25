@@ -67,7 +67,7 @@ export async function convertGalleryPhoto(input: Buffer): Promise<{ full: Buffer
   return { full, thumb };
 }
 
-async function downloadPhoto(url: string, fetcher: typeof fetch): Promise<Buffer> {
+export async function downloadPhoto(url: string, fetcher: typeof fetch): Promise<Buffer> {
   if (!trustedCdnUrl(url)) throw new Error('Untrusted Facebook image URL');
   const response = await fetcher(url, { redirect: 'manual', signal: AbortSignal.timeout(20_000), headers: { accept: 'image/jpeg,image/png,image/webp,image/avif' } });
   if (response.status !== 200 || !['image/jpeg', 'image/png', 'image/webp', 'image/avif']

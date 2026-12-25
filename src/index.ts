@@ -3,7 +3,7 @@ import { runBot } from './bot';
 import { runScraper } from './scraper';
 import { createContainer } from './container';
 import { createBot } from './modules/bot/bot';
-import { USER_COMMANDS } from './modules/bot/commands';
+import { registerBotCommands } from './modules/bot/commands';
 import { runMigrations } from './database/migrate';
 import { startWorker, stopWorkerAndWait } from './services/scheduler';
 import { closeDatabase } from './database/db';
@@ -39,7 +39,7 @@ async function main(): Promise<void> {
   // Start sequential worker
   startWorker(container, 12);
 
-  await bot.api.setMyCommands([...USER_COMMANDS]);
+  await registerBotCommands(bot.api, env.ADMIN_IDS);
 
   if (env.WEBAPP_URL && env.WEBAPP_URL.startsWith('https://')) {
     try {

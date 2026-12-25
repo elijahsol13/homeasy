@@ -154,6 +154,7 @@ export const trackingRoutes: FastifyPluginAsync<{ container: AppContainer }> = a
             link_id: link.id,
             ...trackingService.resolveAttribution(link),
             agent_id: link.agent_id,
+            authenticated_attribution: Boolean(request.telegramUser),
             telegram_username: telegramUsername,
             ip: request.ip,
             ua: request.headers['user-agent'],
@@ -176,11 +177,7 @@ export const trackingRoutes: FastifyPluginAsync<{ container: AppContainer }> = a
     '/api/v1/links',
     { preHandler: requireTelegramAuth },
     async (request, reply) => {
-      const isAdminUser =
-        isAdminTelegramUser(request.telegramUser?.id) ||
-        (request.telegramUser
-          ? container.usersRepo.findByTelegramId(request.telegramUser.id)?.role === 'admin'
-          : false);
+      const isAdminUser = isAdminTelegramUser(request.telegramUser?.id);
 
       if (!isAdminUser) {
         return reply.status(403).send({

@@ -3,10 +3,10 @@ import type { MyContext } from '../session';
 import type { AppContainer } from '../../../container';
 import { createDatabaseBackup } from '../../../database/backup';
 import { runEnrichment } from '../../../database/enrich-properties';
-import { env } from '../../../config/env';
 import { adminMenuKeyboard, adminBackKeyboard } from '../keyboards/admin.keyboard';
 import { getScraperSettings, saveScraperSettings } from '../../../services/settings';
 import { BrightDataJobStore, buildBrightDataPlan, type BrightDataScope } from '../../../services/brightdata-job-control';
+import { isPrivateBotAdmin } from '../admin-access';
 
 export function createAdminHandler(container: AppContainer): Composer<MyContext> {
   const handler = new Composer<MyContext>();
@@ -14,11 +14,7 @@ export function createAdminHandler(container: AppContainer): Composer<MyContext>
   // ─── Guard ────────────────────────────────────────────────────────────────────
 
   function isAdmin(ctx: MyContext): boolean {
-    const from = ctx.from;
-    if (!from) return false;
-    if (env.ADMIN_IDS && env.ADMIN_IDS.includes(from.id)) return true;
-    const user = container.usersRepo.findByTelegramId(from.id);
-    return user?.role === 'admin';
+    return isPrivateBotAdmin(ctx.from?.id, ctx.chat);
   }
 
   // ─── Bright Data collection (VPS worker, manual paid confirmation) ──────────
@@ -60,6 +56,9 @@ export function createAdminHandler(container: AppContainer): Composer<MyContext>
         (job.error ? `\n⚠️ ${safeHtml(job.error.slice(0, 350))}` : '') +
         '\nРезультат обработки может требовать модерации перед появлением в каталоге.';
       const keyboard = new InlineKeyboard().text('🔄 Обновить', 'bd:status').row();
+      if (job.status === 'needs_review') {
+        keyboard.text('🔓 Закрыть после проверки', `bd:review:${job.id}`).row();
+      }
       if (['queued', 'collecting'].includes(job.status) && !job.cancelRequested) {
         keyboard.text('⏹ Остановить следующие запросы', 'bd:cancel').row();
       }
@@ -102,7 +101,7 @@ export function createAdminHandler(container: AppContainer): Composer<MyContext>
     await brightDataReply(ctx, '📥 <b>Bright Data / Facebook</b>\n\nВыбери сценарий и лимит. ' +
       'Команда: <code>/brightdata 1000</code> (3 группы, 14 дней), ' +
       '<code>/brightdata all 500</code> (все публичные, 30 дней), ' +
-      '<code>/brightdata status</code>.\n\nЗапуск вручную; расписания нет.', brightDataMenu());
+      '<code>/brightdata status</code>.\n\nРучной запуск требует подтверждения; автоматические сборы зависят от настроенного расписания.', brightDataMenu());
   });
 
   handler.callbackQuery('bd:open', async (ctx) => {
@@ -160,6 +159,36 @@ export function createAdminHandler(container: AppContainer): Composer<MyContext>
     await brightDataReply(ctx, text, keyboard);
   });
 
+  handler.callbackQuery(/^bd:review:([0-9a-f-]{36})$/, async (ctx) => {
+    if (!isAdmin(ctx)) { await ctx.answerCallbackQuery({ text: '⛔ Только администратор', show_alert: true }); return; }
+    const store = new BrightDataJobStore();
+    try {
+      const job = store.get(ctx.match[1]);
+      if (!job || job.status !== 'needs_review') {
+        await brightDataReply(ctx, 'Задание уже изменилось. Обнови статус.', brightDataMenu());
+        return;
+      }
+      await brightDataReply(ctx,
+        `⚠️ <b>Закрыть проверку задания?</b>\n\nЗадача: <code>${safeHtml(job.runId)}</code>\n` +
+        `Причина: ${safeHtml((job.error ?? 'не указана').slice(0, 350))}\n\n` +
+        'Закрывай только после проверки результатов. Исходный запуск останется с ошибкой; пропущенные данные автоматически не восстановятся. ' +
+        'Блокировка снимется, и расписание снова сможет запускать платные сборы. Незавершённые запросы провайдера не позволят закрыть проверку.',
+        new InlineKeyboard().text('Подтверждаю: проверено', `bd:review-confirm:${job.id}`)
+          .row().text('◀️ Отмена', 'bd:status'));
+    } finally { store.close(); }
+  });
+
+  handler.callbackQuery(/^bd:review-confirm:([0-9a-f-]{36})$/, async (ctx) => {
+    if (!isAdmin(ctx)) { await ctx.answerCallbackQuery({ text: '⛔ Только администратор', show_alert: true }); return; }
+    const store = new BrightDataJobStore();
+    try {
+      store.closeReviewed(ctx.match[1], `admin ${ctx.from?.id ?? 'unknown'} confirmed review via Telegram`);
+      await brightDataReply(ctx, '✅ Проверка закрыта. Старый запуск сохранён как неуспешный; блокировка новых заданий снята.', brightDataMenu());
+    } catch (error) {
+      await brightDataReply(ctx, `⚠️ Не удалось закрыть проверку: ${safeHtml(error instanceof Error ? error.message : String(error))}`, brightDataMenu());
+    } finally { store.close(); }
+  });
+
   handler.callbackQuery('bd:cancel', async (ctx) => {
     if (!isAdmin(ctx)) { await ctx.answerCallbackQuery({ text: '⛔ Только администратор', show_alert: true }); return; }
     const store = new BrightDataJobStore();
@@ -172,8 +201,9 @@ export function createAdminHandler(container: AppContainer): Composer<MyContext>
   // ─── Admin Dashboard ─────────────────────────────────────────────────────────
 
   const DASHBOARD_TEXT =
-    '👑 <b>Admin Control Panel</b>\n\n' +
-    'Welcome to the administrative control panel. Select an action below:';
+    '👑 <b>Админ-меню Homeasy</b>\n\n' +
+    'Сбор Facebook, статистика, резервная копия и служебные команды — ниже. ' +
+    'Меню доступно только в личном чате администратора.';
 
   handler.command('admin', async (ctx) => {
     if (!isAdmin(ctx)) {
@@ -333,6 +363,22 @@ export function createAdminHandler(container: AppContainer): Composer<MyContext>
     });
   });
 
+  handler.callbackQuery('cb:admin:scraper_help', async (ctx) => {
+    if (!isAdmin(ctx)) { await ctx.answerCallbackQuery({ text: '⛔ Только администратор', show_alert: true }); return; }
+    await ctx.answerCallbackQuery();
+    await ctx.editMessageText('🕰 <b>Старый сборщик</b>\n\n' +
+      '<code>/scraper</code> показывает его старую настройку; <code>/scraper on</code> и <code>/scraper off</code> её меняют. ' +
+      'Этот механизм не управляет текущим сбором Bright Data. Для Facebook используй раздел «сбор и статус».',
+    { parse_mode: 'HTML', reply_markup: adminBackKeyboard() });
+  });
+
+  handler.callbackQuery('cb:admin:broadcast_help', async (ctx) => {
+    if (!isAdmin(ctx)) { await ctx.answerCallbackQuery({ text: '⛔ Только администратор', show_alert: true }); return; }
+    await ctx.answerCallbackQuery();
+    await ctx.editMessageText('📣 <b>Рассылка</b>\n\n<code>/broadcast текст</code> показывает только предпросмотр. Рассылка пользователям пока не реализована.',
+    { parse_mode: 'HTML', reply_markup: adminBackKeyboard() });
+  });
+
   // ─── /stats & Metrics ─────────────────────────────────────────────────────────
 
   async function getStatsMessage(): Promise<string> {
@@ -345,6 +391,7 @@ export function createAdminHandler(container: AppContainer): Composer<MyContext>
     const analytics24h = container.analyticsRepo.getSummary(24);
     const metrics24h = container.metricsRepo.getSummaryByHours('all', 24);
     const metricsAllTime = container.metricsRepo.getAllTimeSummary();
+    const canonicalActive = (container.db.prepare("SELECT COUNT(*) AS n FROM canonical_listings WHERE status='active'").get() as { n: number }).n;
 
     return (
       `📊 <b>HomEasy Comprehensive Statistics</b>\n\n` +
@@ -352,15 +399,16 @@ export function createAdminHandler(container: AppContainer): Composer<MyContext>
       `  • Total Registered: <b>${users}</b>\n` +
       `  • Active Users (24h): <b>${analytics24h.activeUsers}</b>\n` +
       `  • Total Events (24h): <b>${analytics24h.totalEvents}</b>\n` +
-      `  • Total Listings: <b>${properties}</b>\n` +
+      `  • Active canonical listings: <b>${canonicalActive}</b>\n` +
+      `  • Legacy properties: <b>${properties}</b>\n` +
       `  • Active Alerts: <b>${filters}</b>\n\n` +
-      `🔄 <b>Scraper Activity (24h):</b>\n` +
+      `🔄 <b>Legacy scraper activity (24h):</b>\n` +
       `  • Runs completed: <b>${metrics24h.runsCount}</b>\n` +
       `  • Total Scraped: <b>${metrics24h.totalScraped}</b>\n` +
       `  • New Inserted: <b>+${metrics24h.inserted}</b>\n` +
       `  • Duplicates: <b>${metrics24h.duplicates}</b>\n` +
       `  • Errors: <b>${metrics24h.errors}</b>\n\n` +
-      `📚 <b>All-Time Scraper Totals:</b>\n` +
+      `📚 <b>Legacy scraper totals:</b>\n` +
       `  • Runs: <b>${metricsAllTime.runsCount}</b>\n` +
       `  • Total Scraped: <b>${metricsAllTime.totalScraped.toLocaleString()}</b>\n` +
       `  • New Inserted: <b>+${metricsAllTime.inserted.toLocaleString()}</b>\n` +
@@ -539,7 +587,7 @@ export function createAdminHandler(container: AppContainer): Composer<MyContext>
     }
 
     await ctx.reply(
-      `📢 <b>Broadcast</b> is not yet implemented.\n\nMessage preview:\n<i>${text}</i>`,
+      `📢 <b>Broadcast</b> is not yet implemented.\n\nMessage preview:\n<i>${safeHtml(text)}</i>`,
       { parse_mode: 'HTML', reply_markup: adminBackKeyboard() },
     );
   });

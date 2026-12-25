@@ -44,6 +44,7 @@ async function main(): Promise<void> {
   console.log(`\nSlug:       ${result.link.slug}`);
   console.log(`Tracking:   ${result.publicUrl}`);
   console.log(`Telegram:   ${result.telegramDeepLink}\n`);
+  if (result.botDeepLink) console.log(`Bot:        ${result.botDeepLink}\n`);
   console.log('Attribution:');
   console.log(JSON.stringify(service.resolveAttribution(result.link), null, 2));
 }

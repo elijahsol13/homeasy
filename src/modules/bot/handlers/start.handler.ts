@@ -3,6 +3,7 @@ import type { MyContext } from '../session';
 import type { AppContainer } from '../../../container';
 import { mainMenuKeyboard } from '../keyboards/main.keyboard';
 import { env } from '../../../config/env';
+import { isPrivateBotAdmin } from '../admin-access';
 
 const WELCOME_TEXT = `
 🏡 <b>Welcome to HomEasy — Rent & Property Cambodia!</b>
@@ -59,7 +60,7 @@ export function createStartHandler(container: AppContainer): Composer<MyContext>
       console.log(`👑 Auto-promoted user ${from.id} (@${from.username}) to admin`);
     }
 
-    const isAdmin = env.ADMIN_IDS.includes(from.id) || user.role === 'admin';
+    const isAdmin = isPrivateBotAdmin(from.id, ctx.chat);
 
     await ctx.reply(WELCOME_TEXT, {
       parse_mode: 'HTML',
@@ -70,7 +71,7 @@ export function createStartHandler(container: AppContainer): Composer<MyContext>
   handler.command('menu', async (ctx) => {
     const from = ctx.from;
     const user = from ? container.usersRepo.upsertUser(from.id, from.username ?? null) : null;
-    const isAdmin = from ? (env.ADMIN_IDS.includes(from.id) || user?.role === 'admin') : false;
+    const isAdmin = isPrivateBotAdmin(from?.id, ctx.chat);
     await ctx.reply('📋 <b>Main Menu</b>', {
       parse_mode: 'HTML',
       reply_markup: mainMenuKeyboard({ alertsPaused: user?.alerts_paused === 1, isAdmin }),
@@ -93,7 +94,7 @@ export function createStartHandler(container: AppContainer): Composer<MyContext>
     } else {
       const from = ctx.from;
       const user = from ? container.usersRepo.findByTelegramId(from.id) : null;
-      const isAdmin = from ? (env.ADMIN_IDS.includes(from.id) || user?.role === 'admin') : false;
+      const isAdmin = isPrivateBotAdmin(from?.id, ctx.chat);
       await ctx.reply('📋 <b>Main Menu</b>', {
         parse_mode: 'HTML',
         reply_markup: mainMenuKeyboard({ alertsPaused: user?.alerts_paused === 1, isAdmin }),
@@ -104,7 +105,7 @@ export function createStartHandler(container: AppContainer): Composer<MyContext>
   handler.command('help', async (ctx) => {
     const from = ctx.from;
     const user = from ? container.usersRepo.findByTelegramId(from.id) : null;
-    const isAdmin = from ? (env.ADMIN_IDS.includes(from.id) || user?.role === 'admin') : false;
+    const isAdmin = isPrivateBotAdmin(from?.id, ctx.chat);
     await ctx.reply(HELP_TEXT, {
       parse_mode: 'HTML',
       reply_markup: mainMenuKeyboard({ alertsPaused: user?.alerts_paused === 1, isAdmin }),

@@ -41,11 +41,13 @@ import { runMigrations } from '../src/database/migrate';
 import { createAiRouter, validateCompleteBatchItems, type AiRunMetric } from '../src/modules/ai';
 import { validateCanonicalListingBatch } from '../src/modules/parser/canonical-listing-extractor';
 import { SourceIngestionRepository } from '../src/database/repositories/source-ingestion.repo';
+import { AtomicIngestionError, writeIngestionFailureEvidence } from '../src/modules/parser/ingestion-failure';
 import { ReplayAdapter } from '../src/modules/parser/replay-adapter';
 import { createContainer } from '../src/container';
 import { stableMediaHash } from '../src/modules/parser/media-identity';
 import { facebookRepostCodeKey } from '../src/modules/parser/facebook-repost-key';
 import { resolveBrightDataAcquisition, type BrightDataAcquisitionResolution, type BrightDataRawEnvelope } from '../src/services/brightdata-acquisition';
+import { extractBrightDataPhotos } from '../src/modules/media/brightdata-hosted-media';
 
 const OUTPUT_DIR = path.resolve(process.env.BRIGHTDATA_OUTPUT_DIR ?? path.join(process.cwd(), 'tmp', 'brightdata-test'));
 // Sized for Groq free tier on qwen/qwen3.8-27b: ITPM 7,000 / TPM 8K / TPD 200K (console.groq.com/docs/rate-limits).
@@ -115,6 +117,7 @@ interface FacebookPost {
   userName?: string;
   source: string; // input URL from request
   photos?: string[];
+  hostedMediaCandidates?: Array<{ sourceUrl: string; anchorId: string }>;
 }
 
 interface ClassifiedPost extends FacebookPost {
@@ -281,6 +284,8 @@ async function loadLatestFullRunRecords(acquisition: BrightDataAcquisitionResolu
         userName: r.user_username_raw ? String(r.user_username_raw) : undefined,
         source: input.url ?? '',
         photos,
+        // Do not bind a shared/original post's attachments to this post.
+        hostedMediaCandidates: extractBrightDataPhotos(r.attachments),
       });
     }
   }
@@ -309,6 +314,7 @@ async function loadReplayRecords(file: string): Promise<FacebookPost[]> {
       userUrl: raw.userUrl ? String(raw.userUrl) : undefined,
       userName: raw.userName ? String(raw.userName) : undefined,
       photos: Array.isArray(raw.photos) ? raw.photos.filter((photo): photo is string => typeof photo === 'string') : [],
+      hostedMediaCandidates: Array.isArray(raw.hostedMediaCandidates) ? extractBrightDataPhotos(raw.hostedMediaCandidates.map((photo: { sourceUrl?: string; anchorId?: string }) => ({ type:'Photo', id:photo?.anchorId, downloadable_url:photo?.sourceUrl }))) : [],
     });
   }
   if (!posts.length) throw new Error('BRIGHTDATA_REPLAY_FILE has no usable posts');
@@ -1037,14 +1043,25 @@ async function main() {
 
   if (db && canonicalIngestion) {
       const container = createContainer({ db });
-      const result = await container.ingestionService.ingestBatch(new ReplayAdapter(outFile), acquisition.context);
+      let result;
+      try {
+        result = await container.ingestionService.ingestBatch(new ReplayAdapter(outFile), acquisition.context);
+      } catch (error) {
+        if (error instanceof AtomicIngestionError) {
+          await writeIngestionFailureEvidence(OUTPUT_DIR, RUN_ID, error.errors);
+        }
+        throw error;
+      }
       console.log('📥 Canonical ingestion:', JSON.stringify({
         rawReceived: result.inputItems, newSourceItems: result.newSourceItems,
         changedSourceItems: result.updatedSourceItems, unchangedSourceItems: result.unchangedSourceItems,
         newVersions: result.newVersions, aiProviderModelRecords: result.providerCounts,
         errors: result.errors.length, runId: result.runId,
       }, null, 2));
-      if (result.errors.length) process.exitCode = 2;
+      if (result.errors.length) {
+        await writeIngestionFailureEvidence(OUTPUT_DIR, RUN_ID, result.errors);
+        process.exitCode = 2;
+      }
   }
 
   console.log('\n═══════════════════════════════════════════════════════════════');

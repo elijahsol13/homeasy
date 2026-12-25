@@ -4,7 +4,28 @@ import { runMigrations } from '../src/database/migrate';
 import { buildApiServer } from '../src/modules/api/server';
 import { env } from '../src/config/env';
 import { TrackingLinkService } from '../src/services/tracking.service';
+import { buildProductAnalyticsReport } from '../src/services/product-analytics-report';
 import type { FastifyInstance } from 'fastify';
+
+it('builds distinct bot and Mini App campaign links using the same tracked slug', () => {
+  const db = new DatabaseSync(':memory:');
+  runMigrations(db);
+  const container = createContainer({ db });
+  const oldUser = env.TELEGRAM_BOT_USERNAME;
+  const oldMini = env.TELEGRAM_MINIAPP_URL;
+  env.TELEGRAM_BOT_USERNAME = 'HomeasyTestBot';
+  env.TELEGRAM_MINIAPP_URL = 'https://t.me/HomeasyTestBot/app';
+  try {
+    const service = new TrackingLinkService(container);
+    const result = service.createLink({ source: 'facebook', campaign: 'group' });
+    expect((result as unknown as { botDeepLink: string }).botDeepLink).toBe(`https://t.me/HomeasyTestBot?start=${result.link.slug}`);
+    expect(result.telegramDeepLink).toBe(`https://t.me/HomeasyTestBot/app?startapp=${result.link.slug}`);
+  } finally {
+    env.TELEGRAM_BOT_USERNAME = oldUser;
+    env.TELEGRAM_MINIAPP_URL = oldMini;
+    db.close();
+  }
+});
 
 describe('Tracking gateway /r/:slug', () => {
   let db: DatabaseSync;
@@ -30,6 +51,27 @@ describe('Tracking gateway /r/:slug', () => {
     const res = await app.inject({ method: 'GET', url: '/r/doesnotexist' });
     expect(res.statusCode).toBe(404);
     expect(res.headers['content-type']).toContain('text/html');
+  });
+
+  it('attributes later authenticated Mini App actions only to a verified tracked open', async () => {
+    const link = container.trackedLinksRepo.createLink({ source: 'facebook', campaign: 'mini_group' });
+    const opened = await app.inject({ method: 'POST', url: `/api/v1/links/${link.slug}/opened`, headers: { 'x-dev-telegram-id': '987654321' }, payload: {} });
+    expect(opened.statusCode).toBe(200);
+    container.analyticsRepo.trackEvent({ telegramId: 987654321, eventType: 'listing_view', metadata: { listing_public_ref: 'lst_test' } });
+    const row = db.prepare("SELECT metadata FROM usage_events WHERE telegram_id=987654321 AND event_type='listing_view' ORDER BY id DESC LIMIT 1").get() as { metadata: string };
+    expect(JSON.parse(row.metadata)).toEqual({ listing_public_ref: 'lst_test', bot_start_source: 'unknown', miniapp_start_source: 'facebook', miniapp_start_campaign: 'mini_group' });
+    const today = new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    expect(buildProductAnalyticsReport(db, today, today).miniappCampaigns).toContainEqual({ source: 'facebook', campaign: 'mini_group', starts: 1, viewers: 1, contactUsers: 0 });
+    const untrusted = await app.inject({ method: 'POST', url: `/api/v1/links/${link.slug}/opened`, payload: { telegram_user_id: 123456789 } });
+    expect(untrusted.statusCode).toBe(200);
+    container.analyticsRepo.trackEvent({ telegramId: 123456789, eventType: 'listing_view', metadata: { listing_public_ref: 'lst_test' } });
+    const untrustedRow = db.prepare("SELECT metadata FROM usage_events WHERE telegram_id=123456789 AND event_type='listing_view' ORDER BY id DESC LIMIT 1").get() as { metadata: string };
+    expect(JSON.parse(untrustedRow.metadata)).toEqual({ listing_public_ref: 'lst_test', bot_start_source: 'unknown' });
+    db.prepare("UPDATE usage_events SET created_at = datetime('now', '-8 days') WHERE telegram_id=987654321 AND event_type='miniapp_opened'").run();
+    container.analyticsRepo.trackEvent({ telegramId: 987654321, eventType: 'contact_granted', metadata: { listing_public_ref: 'lst_test' } });
+    const expired = db.prepare("SELECT metadata FROM usage_events WHERE telegram_id=987654321 AND event_type='contact_granted' ORDER BY id DESC LIMIT 1").get() as { metadata: string };
+    expect(JSON.parse(expired.metadata)).toEqual({ listing_public_ref: 'lst_test', bot_start_source: 'unknown' });
+    db.prepare('DELETE FROM usage_events WHERE telegram_id IN (?, ?)').run(987654321, 123456789);
   });
 
   it('mints a link as admin and redirects clicks to the Mini App deep link', async () => {

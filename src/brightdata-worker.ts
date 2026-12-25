@@ -4,8 +4,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { BrightDataJobStore, type BrightDataJob } from './services/brightdata-job-control';
 import { resolveBrightDataAcquisition, type BrightDataRawEnvelope } from './services/brightdata-acquisition';
+import { runBrightDataMediaCycle } from './modules/media/brightdata-hosted-media';
+import { brightDataNotificationRecipient } from './services/brightdata-notifications';
+import { summarizeIngestionErrors, type IngestionItemError } from './modules/parser/ingestion-failure';
 
 const outputDir = path.resolve(process.env.BRIGHTDATA_OUTPUT_DIR ?? './data/brightdata/raw');
 
@@ -19,12 +23,14 @@ function runScript(script: 'brightdata-batch-test' | 'brightdata-classify', args
   });
 }
 
-async function sendNotification(job: BrightDataJob, message: string): Promise<void> {
-  if (!process.env.BOT_TOKEN || job.chatId === 0) return;
+export async function sendNotification(job: BrightDataJob, message: string): Promise<void> {
+  if (!process.env.BOT_TOKEN) return;
+  const recipient = brightDataNotificationRecipient(job.chatId, process.env.WEEKLY_SOURCE_REPORT_RECIPIENT_ID);
+  if (!recipient) { console.warn('Bright Data notification recipient is not configured'); return; }
   try {
     const response = await fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendMessage`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: job.chatId, text: message }),
+      body: JSON.stringify({ chat_id: recipient, text: message }),
       signal: AbortSignal.timeout(10000),
     });
     if (!response.ok) console.warn('Bright Data notification failed:', response.status);
@@ -176,6 +182,7 @@ export async function executeJob(job: BrightDataJob, store: BrightDataJobStore, 
     catch (error) { console.warn('Bright Data notification failed:', error); }
   };
   let retryableClassification = false;
+  let classificationStartedAt: number | undefined;
   const reportPath = path.join(directory, `${job.runId}_ai_group_report.json`);
   try {
     if (!process.env.DATABASE_PATH) throw new Error('DATABASE_PATH missing on worker');
@@ -230,6 +237,7 @@ export async function executeJob(job: BrightDataJob, store: BrightDataJobStore, 
     }
     if (recovering && store.get(job.id)?.cancelRequested) throw new Error('Classification recovery cancelled');
     retryableClassification = true;
+    classificationStartedAt = Date.now();
     // Uses the existing AI router, dedup, extraction and canonical ingestion.
     await run('brightdata-classify', [], {
       ...vars, BRIGHTDATA_SOURCE_RUN_ID: job.runId, BRIGHTDATA_REPLAY_FILE: '',
@@ -248,9 +256,24 @@ export async function executeJob(job: BrightDataJob, store: BrightDataJobStore, 
       totalUniqueSupply: report.totalUniqueSupply, totalUniqueDemand: report.totalUniqueDemand,
       classificationCounts: report.classificationCounts, groupReports: report.reports, collectionGroups,
     } });
-    await notifySafely(`✅ Bright Data: обработано ${summary.recordsReceived} постов из ${summary.groupsAttempted} групп. AI, дедупликация и canonical ingest завершены. /brightdata status`);
+    await notifySafely(`✅ Bright Data: обработано ${summary.recordsReceived} постов из ${summary.groupsAttempted} групп. ` +
+      `Уникальных предложений: ${report.totalUniqueSupply ?? 'нет данных'}; запросов: ${report.totalUniqueDemand ?? 'нет данных'}. ` +
+      'AI, дедупликация и сохранение завершены. /brightdata status');
   } catch (error) {
     let message = error instanceof Error ? error.message : String(error);
+    try {
+      const evidencePath = path.join(directory, `${job.runId}_ai_ingestion_errors.json`);
+      const stat = await fs.stat(evidencePath);
+      if (classificationStartedAt === undefined || stat.mtimeMs < classificationStartedAt) throw new Error('Stale evidence');
+      const raw = await fs.readFile(evidencePath, 'utf8');
+      const evidence: unknown = JSON.parse(raw);
+      if (evidence && typeof evidence === 'object' && 'runId' in evidence && evidence.runId === `${job.runId}_ai`
+        && 'errors' in evidence && Array.isArray(evidence.errors)) {
+        const categories = summarizeIngestionErrors(evidence.errors.filter((entry: unknown): entry is IngestionItemError =>
+          Boolean(entry && typeof entry === 'object' && 'message' in entry && typeof entry.message === 'string')));
+        message += `; ошибки сохранения: блокировка базы ${categories.locked ?? 0}, ограничения базы ${categories.constraint ?? 0}, другие ${categories.other ?? 0}`;
+      }
+    } catch { /* No private error evidence was produced for this failure. */ }
     const previous = store.get(job.id);
     if (previous?.status === 'classifying') {
       if (retryableClassification && store.isScheduledJob(job.id)) {
@@ -279,11 +302,39 @@ export async function executeJob(job: BrightDataJob, store: BrightDataJobStore, 
 
 async function main(): Promise<void> {
   const store = new BrightDataJobStore();
+  let mediaDb: DatabaseSync | undefined;
+  let mediaState: DatabaseSync | undefined;
+  let mediaRun: Promise<void> | undefined;
   const interrupted = store.recoverInterrupted();
   if (interrupted) console.error(`Bright Data: recovered ${interrupted} interrupted jobs (classification retry or operator review)`);
   let stopping = false;
   process.once('SIGTERM', () => { stopping = true; });
   process.once('SIGINT', () => { stopping = true; });
+  const tickMedia = (): void => {
+    if (stopping || mediaRun || !process.env.DATABASE_PATH) return;
+    mediaRun = (async () => {
+      const databasePath = path.resolve(process.env.DATABASE_PATH!);
+      const mediaDir = path.join(path.dirname(databasePath), 'brightdata');
+      if (!mediaDb || !mediaState) {
+        try {
+          await fs.mkdir(mediaDir, { recursive: true, mode: 0o700 });
+          await fs.access(databasePath);
+          mediaDb = new DatabaseSync(databasePath);
+          mediaDb.exec('PRAGMA busy_timeout=5000');
+          mediaState = new DatabaseSync(path.join(mediaDir, 'media-state.sqlite'));
+          await fs.chmod(path.join(mediaDir, 'media-state.sqlite'), 0o600);
+          mediaState.exec('PRAGMA busy_timeout=5000');
+        } catch (error) {
+          mediaDb?.close(); mediaState?.close(); mediaDb = undefined; mediaState = undefined;
+          throw error;
+        }
+      }
+      await runBrightDataMediaCycle(mediaDb, mediaState, path.join(path.dirname(databasePath), 'media'));
+    })().catch(error => { console.error('Bright Data media cycle failed:', error instanceof Error ? error.message : 'unknown error'); })
+      .finally(() => { mediaRun = undefined; });
+  };
+  tickMedia();
+  const mediaTimer = setInterval(tickMedia, 30_000);
   let lastRecovery = 0;
   try {
     while (!stopping) {
@@ -304,7 +355,7 @@ async function main(): Promise<void> {
         await new Promise((resolve) => setTimeout(resolve, 2000));
       }
     }
-  } finally { store.close(); }
+  } finally { clearInterval(mediaTimer); if (mediaRun) await mediaRun; mediaDb?.close(); mediaState?.close(); store.close(); }
 }
 
 if (require.main === module) main().catch((error) => { console.error(error); process.exitCode = 1; });
