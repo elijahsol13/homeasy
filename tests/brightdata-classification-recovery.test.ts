@@ -129,10 +129,17 @@ describe('offline classification worker recovery', () => {
     store.recoverInterrupted();
     const retry = store.claimNext(retryTime())!;
     const run = jest.fn(async (_script: string, _args: string[], vars: Record<string, string>) => {
-      fs.writeFileSync(path.join(dir, `${vars.BRIGHTDATA_RUN_ID}_ingestion_errors.json`), JSON.stringify({
+      const evidencePath = path.join(dir, `${vars.BRIGHTDATA_RUN_ID}_ingestion_errors.json`);
+      fs.writeFileSync(evidencePath, JSON.stringify({
         runId: vars.BRIGHTDATA_RUN_ID,
         errors: [{ externalId: 'private-id', message: 'UNIQUE constraint failed: private-content' }],
       }));
+      // The worker rejects evidence older than the attempt start. Filesystems
+      // that truncate mtime to whole seconds would otherwise make this test
+      // fail deterministically (floor(write) < Date.now() at attempt start);
+      // pin the mtime just past the attempt so the check stays precision-free.
+      const pastAttemptStart = new Date(Date.now() + 10_000);
+      fs.utimesSync(evidencePath, pastAttemptStart, pastAttemptStart);
       throw new Error('classifier exited');
     });
     await executeJob(retry, store, { directory: dir, run, notify });
